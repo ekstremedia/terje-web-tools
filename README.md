@@ -1,9 +1,9 @@
-# deploy-ui
+# terje-web-tools
 
-One deploy live view for every project: phase tabs, one progress bar, the running step and its last log
-line, a short summary, the links for the profile it ran on, and one terminal bell as the very last byte.
+Tools shared by the web projects on Terje's Mac (nesthus_2026, vestfold-info, turlink-web, huskeapp and the
+ones to come).
 
-Each project vendors `lib/deploy-ui.sh` into its own `bin/lib/` (it must deploy on its own on the VPS and the
-NUC) and adds a `bin/lib/deploy-ui.project.sh` with its steps' tabs, summarisers and links.
-
-Status: being built. The plan is `plans/SharedDeployUi.md`.
+| folder | what |
+|---|---|
+| [`mailpit/`](mailpit/README.md) | One Mailpit that catches the mail of every local Docker project: http://localhost:8025/mailpit/, SMTP `host.docker.internal:1025`. `cd mailpit && make up` |
+| `deploy-ui/` | *Being built.* One deploy live view for every project (phase tabs, one progress bar, the links for the profile it ran on, one bell at the very end), vendored into each project's `bin/lib/`. Plan: [`plans/SharedDeployUi.md`](plans/SharedDeployUi.md) |

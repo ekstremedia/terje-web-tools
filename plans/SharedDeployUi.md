@@ -35,14 +35,15 @@ checked in containers/CI today.
 
 ## Decisions
 
-1. **Source of truth: a new repo, `ekstremedia/deploy-ui` (private), vendored into each project** at
+1. **Source of truth: the `deploy-ui/` folder of `ekstremedia/terje-web-tools` (private; renamed from `deploy-ui` on
+   2026-12-17, and home of the shared Mailpit too), vendored into each project** at
    `bin/lib/deploy-ui.sh`. Every repo must deploy on its own (the VPS, the NUC), so nothing is read from
    `~/projects` at run time. A submodule was rejected (every checkout and worktree needs an extra step).
 2. **The core is nesthus's `deploy-ui.sh`** (most modular, declarative plan, per-step logs, tested), plus
    turlink's trailer hook and bash 3.2 `~` fix, plus what vestfold's view has that it lacks (list below).
 3. **The vendored copy is never edited in place.** It starts with a header naming the deploy-ui version and the
    sha256 of the rest of the file; each project gets a small test that recomputes it and fails on a hand edit
-   (the fix is a change in deploy-ui and a re-sync).
+   (the fix is a change in terje-web-tools and a re-sync).
 4. **Project part in a second file, `bin/lib/deploy-ui.project.sh`** (owned by the project): `UI_NAME`, tabs,
    summarisers, the links per profile, extra summary lines, cleanup hooks. `deploy.sh` keeps the steps and the
    profile resolution, as today.
@@ -84,11 +85,11 @@ Each phase is one PR in the repo it changes, following that repo's rules (branch
 the PR; CI only when Terje asks). No production deploy is run by an agent; each phase is proven with
 `--dry-run`, the plain and live modes on the local Docker profile, and the tests.
 
-1. **deploy-ui repo: the core.** `lib/deploy-ui.sh` (from nesthus + the additions), `bin/vendor <project-dir>`
-   (copies with the version/hash header) and `bin/vendor --check <project-dir>`, `tests/` (a bash test runner:
+1. **terje-web-tools: the core.** `deploy-ui/lib/deploy-ui.sh` (from nesthus + the additions), `deploy-ui/bin/vendor <project-dir>`
+   (copies with the version/hash header) and `deploy-ui/bin/vendor --check <project-dir>`, `deploy-ui/tests/` (a bash test runner:
    pty test for BEL-last and no tool bytes on the terminal, OSC-ends-in-ST, plain mode, failure path, Ctrl-C,
-   bash 3.2 greps, the links block per profile), README with the interface and a 30-line example project.
-   Version `v1.0.0` tag.
+   bash 3.2 greps, the links block per profile), `deploy-ui/README.md` with the interface and a 30-line example project.
+   Tag `deploy-ui-v1.0.0`.
 2. **nesthus_2026.** Vendor the core; move the summarisers and tab list into `deploy-ui.project.sh`; links:
    docker → App, Vite, Reverb, Mailpit, PostgreSQL (127.0.0.1:5433), Redis; host-dev → https://dev.nesthus.no
    (+ the status host if set); host-prod → https://nesthus.no; container/host-local → APP_URL. Adapt
@@ -107,7 +108,7 @@ the PR; CI only when Terje asks). No production deploy is run by an agent; each 
    dev → App, Mailpit, Reverb (the `print_urls` set); prod → APP_URL. `make deploy PLAIN=1` keeps the old
    scrolling form.
 6. **Close-out.** Each project's deploy doc names deploy-ui and the re-sync command; `~/.claude/CLAUDE.md` gets
-   two lines ("deploy view: ekstremedia/deploy-ui, never edit the vendored copy"); issues filed for anything
+   two lines ("deploy view: terje-web-tools/deploy-ui, never edit the vendored copy"); issues filed for anything
    deferred.
 
 ## Risks
@@ -117,4 +118,4 @@ the PR; CI only when Terje asks). No production deploy is run by an agent; each 
   the live mode, a failing step and Ctrl-C locally before the PR is ready; `PLAIN=1` stays the escape hatch.
 - **vestfold's 2015-line script.** Its step bodies stay; only the plumbing around them changes, one step group
   per commit.
-- **Drift returning.** The hash test in each project, and `bin/vendor --check` over all four from deploy-ui.
+- **Drift returning.** The hash test in each project, and `deploy-ui/bin/vendor --check` over all four.

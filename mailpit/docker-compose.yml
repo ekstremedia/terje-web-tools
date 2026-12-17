@@ -1,0 +1,35 @@
+# One Mailpit for every Docker project on this Mac (nesthus_2026, vestfold-info, huskeapp,
+# turlink-web and whatever comes next). See README.md for how a project connects to it.
+#
+# Starts with Docker Desktop (restart: always) and keeps its mail in a named volume.
+# Both ports are bound to 127.0.0.1 only: Mailpit holds every password-reset link and
+# invite token the apps send, with no login in front of it.
+# The project name is from when this lived in ~/projects/dev-mailpit: kept, because the mail volume
+# (dev-mailpit_mailpit_data) is named after it.
+name: dev-mailpit
+
+services:
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: mailpit
+    restart: always
+    ports:
+      - '127.0.0.1:8025:8025' # web UI: http://localhost:8025/mailpit/
+      - '127.0.0.1:1025:1025' # SMTP; containers reach it as host.docker.internal:1025
+    volumes:
+      - mailpit_data:/data
+    environment:
+      MP_DATABASE: /data/mailpit.db
+      # Never delete anything automatically (Mailpit's default keeps only the newest 500):
+      # mail stays until it is deleted in the UI or with `make clear`. No MP_MAX_AGE either.
+      MP_MAX_MESSAGES: 0
+      # Kept from nesthus_2026's old Mailpit so the URL did not change.
+      MP_WEBROOT: mailpit
+      # Any SMTP username/password (or none) is accepted, over plain SMTP. A project that
+      # logs in with its own name gets every message tagged with it (search `tag:nesthus`).
+      MP_SMTP_AUTH_ACCEPT_ANY: 'true'
+      MP_SMTP_AUTH_ALLOW_INSECURE: 'true'
+      MP_TAGS_USERNAME: 'true'
+
+volumes:
+  mailpit_data:
