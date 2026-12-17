@@ -1,0 +1,2 @@
+#!/bin/sh
+printf 'a:a_00: stopped\na:a_00: started\n'

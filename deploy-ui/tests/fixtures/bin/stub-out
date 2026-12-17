@@ -1,0 +1,6 @@
+#!/bin/sh
+# Prints on stdout (the caller wants it) and on stderr (the log wants it), after a pause.
+sleep "${EX_SLEEP:-0.5}"
+echo "probe-ok"
+echo "probe-err" >&2
+exit "${EX_FAIL:-0}"

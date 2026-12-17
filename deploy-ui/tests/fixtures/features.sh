@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# One scenario per argument, for the parts of deploy-ui the example project does not use.
+# Results the test reads back from the state of the run go to $EX_OUT.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+PATH="$here/bin:$PATH"
+. "${DEPLOY_UI_LIB:?set DEPLOY_UI_LIB}"
+
+UI_NAME=features
+UI_TABS=(Code Backend Frontend)
+scenario=${1:?scenario}
+
+mark_exit() { echo ran >>"$EX_OUT/exit-ran"; }
+trailer() { printf '  TRAILER-LINE\n'; }
+
+ui_plan a Code "Alpha" 1
+ui_plan b Backend "Beta" 1
+ui_plan c Frontend "Gamma" 1
+
+if [ "${EX_DRY:-0}" = 1 ]; then
+	ui_begin a "Alpha"
+	capture echo "dry-run capture ran"
+	ui_finish
+	exit 0
+fi
+
+ui_init "${EX_LIVE:-1}" features.test host-dev 2222bbbb
+ui_on_exit_add mark_exit
+
+case "$scenario" in
+skip)
+	ui_begin a "Alpha"
+	capture sleep 0.3
+	ui_skip b "no database here"
+	ui_begin c "Gamma"
+	capture sleep 0.3
+	;;
+suspend)
+	ui_begin a "Alpha"
+	capture sleep 0.3
+	ui_suspend
+	echo "PROMPT-OUT"
+	echo "PROMPT-ERR" >&2
+	ui_resume
+	echo "HIDDEN-OUT"
+	echo "HIDDEN-ERR" >&2
+	capture sleep 0.3
+	;;
+wait)
+	ui_begin a "Alpha"
+	got=$(ui_wait stub-out)
+	echo "$got" >"$EX_OUT/wait-result"
+	rc=0
+	EX_FAIL=7 ui_wait stub-out >/dev/null || rc=$?
+	echo "$rc" >"$EX_OUT/wait-rc"
+	;;
+pause)
+	ui_begin a "Alpha"
+	ui_pause 1
+	;;
+counter)
+	UI_COUNTER=1
+	ui_begin a "Alpha"
+	capture sleep 0.3
+	ui_skip b "not needed"
+	ui_begin c "Gamma"
+	capture sleep 0.3
+	;;
+summary)
+	UI_LABEL="Workers restarted"
+	ui_summary_line Build abc123
+	ui_summary_line "Nuxt id" 9f8e7d
+	UI_TRAILER=trailer
+	ui_link App http://features.test
+	ui_begin a "Alpha"
+	capture sleep 0.3
+	;;
+fail)
+	ui_begin a "Alpha"
+	capture sh -c 'echo "boom on stderr" >&2; exit 4'
+	;;
+esac
+ui_finish

@@ -1,0 +1,5 @@
+#!/bin/sh
+# A tool that misbehaves on a terminal: a BEL, an OSC title ended by BEL, an OSC title ended by ST.
+echo "Already up to date."
+printf '\a\033]2;from a tool\a'
+printf '\033]0;title two\033\\'

@@ -1,0 +1,12 @@
+#!/bin/sh
+# EX_FAIL: exit status. EX_SLEEP: how long it takes. EX_PIDFILE: hang until killed, and say who we are.
+echo "building client"
+if [ -n "${EX_PIDFILE:-}" ]; then
+	echo $$ >"$EX_PIDFILE"
+	sleep 31 &
+	echo $! >"$EX_PIDFILE.sleep"
+	wait
+	exit 0
+fi
+sleep "${EX_SLEEP:-0.3}"
+exit "${EX_FAIL:-0}"

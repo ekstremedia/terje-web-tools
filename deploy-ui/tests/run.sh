@@ -1,0 +1,767 @@
+#!/usr/bin/env bash
+# deploy-ui's tests: a dependency-free runner, no bats needed.
+#
+#   /bin/bash tests/run.sh            all tests (bash 3.2 on a Mac, which is the point)
+#   bash tests/run.sh live            only the tests whose name contains "live"
+#   tests/run-linux.sh                the same suite in Docker (bash 5, util-linux `script`)
+#
+# The live view only switches on for a terminal, so most tests run the example
+# project under a pty made by `script`. BSD `script` (macOS) and util-linux
+# `script` (Linux) take different arguments; the harness below detects which one
+# it has. The fixtures run under the same bash that runs this file.
+#
+# Written for bash 3.2 like everything else here: no associative arrays, no
+# mapfile, no ${x,,}.
+
+set -u
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+LIB=$ROOT/lib/deploy-ui.sh
+VENDOR=$ROOT/bin/vendor
+FIX=$ROOT/tests/fixtures
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/deploy-ui-tests.XXXXXX")
+TMP=$(cd "$TMP" && pwd -P)
+trap 'rm -rf "$TMP"' EXIT
+: >"$TMP/.pass"
+: >"$TMP/.fail"
+CUR=''
+
+case "$(uname -s)" in
+Darwin) UTF8=en_US.UTF-8 ;;
+*) UTF8=C.UTF-8 ;;
+esac
+
+# --- assertions -------------------------------------------------------------
+
+_pass() { echo . >>"$TMP/.pass"; }
+_fail() {
+	echo "$CUR: $*" >>"$TMP/.fail"
+	printf '    FAIL  %s\n' "$*"
+}
+
+# assert_eq WHAT EXPECTED ACTUAL
+assert_eq() {
+	if [ "$2" = "$3" ]; then
+		_pass
+	else
+		_fail "$1: expected [$2], got [$3]"
+	fi
+}
+
+# assert_has FILE NEEDLE [WHAT] - FILE contains the literal NEEDLE.
+assert_has() {
+	if LC_ALL=C grep -aqF -- "$2" "$1"; then
+		_pass
+	else
+		_fail "${3:-$2}: not found in $(basename "$1")"
+	fi
+}
+
+assert_lacks() {
+	if LC_ALL=C grep -aqF -- "$2" "$1"; then
+		_fail "${3:-$2}: found in $(basename "$1")"
+	else
+		_pass
+	fi
+}
+
+# assert_true WHAT cmd... - the command succeeds.
+assert_true() {
+	local what=$1
+	shift
+	if "$@"; then
+		_pass
+	else
+		_fail "$what"
+	fi
+}
+
+# count_byte FILE OCTAL - how many times that byte occurs.
+count_byte() {
+	LC_ALL=C tr -cd "$2" <"$1" | wc -c | tr -d ' '
+}
+
+last_byte() {
+	tail -c 1 "$1" | od -An -tx1 | tr -d ' \n'
+}
+
+# offset FILE NEEDLE - byte offset of the first occurrence, or -1.
+offset() {
+	local o
+	o=$(LC_ALL=C grep -abo -F -- "$2" "$1" | head -n 1 | cut -d: -f1)
+	echo "${o:--1}"
+}
+
+# --- the pty harness ----------------------------------------------------------
+
+PTY=''
+if script --version 2>&1 | grep -q util-linux; then
+	PTY=util
+elif script -q /dev/null true >/dev/null 2>&1 </dev/null; then
+	PTY=bsd
+fi
+
+# run_to SECONDS OUT cmd... - run with a time limit; the status is in RC.
+RC=0
+run_to() {
+	local limit=$1 out=$2 pid wd i
+	shift 2
+	# Job control on, so the background job keeps SIGINT: a plain `&` in a script
+	# starts it with SIGINT ignored, and the shell under test could not trap it.
+	set -m
+	"$@" >"$out" 2>&1 </dev/null &
+	pid=$!
+	set +m
+	(
+		i=0
+		while [ "$i" -lt "$limit" ] && kill -0 "$pid" 2>/dev/null; do
+			sleep 1
+			i=$((i + 1))
+		done
+		kill -9 "$pid" 2>/dev/null
+	) >/dev/null 2>&1 </dev/null &
+	wd=$!
+	RC=0
+	wait "$pid" || RC=$?
+	kill "$wd" 2>/dev/null
+	wait "$wd" 2>/dev/null
+	return 0
+}
+
+# run_pty OUT cmd... - run under a pty; OUT gets everything the terminal received.
+run_pty() {
+	local out=$1
+	shift
+	case "$PTY" in
+	bsd) run_to 60 "$out" script -q /dev/null "$@" ;;
+	util) run_to 60 "$out" script -qec "$(printf '%q ' "$@")" /dev/null ;;
+	*)
+		echo "no usable \`script\` for a pty" >&2
+		return 1
+		;;
+	esac
+}
+
+# The environment every fixture run gets, in a fresh directory per call:
+#   new_run NAME  -> RUN (the directory), with home/, state/, out/, work/<name>
+new_run() {
+	RUN="$TMP/$CUR.$1.$$.$RANDOM"
+	mkdir -p "$RUN/home" "$RUN/state" "$RUN/out" "$RUN/work/$1"
+}
+
+# example_env - the environment, as arguments for env.
+envs() {
+	printf '%s\n' "HOME=$RUN/home" "XDG_STATE_HOME=$RUN/state" "TERM=xterm-256color" \
+		"LC_ALL=$UTF8" "DEPLOY_UI_LIB=${LIB_UNDER_TEST:-$LIB}" "EX_OUT=$RUN/out" "BASH_ENV="
+}
+
+# ex_pty OUT NAME SCRIPT [VAR=value]... -- args... - run a fixture script under a pty.
+ex_pty() {
+	local out=$1 name=$2 script=$3 extra=() args=()
+	shift 3
+	while [ $# -gt 0 ] && [ "$1" != -- ]; do
+		extra+=("$1")
+		shift
+	done
+	if [ "${1:-}" = -- ]; then
+		shift
+	fi
+	args=("$@")
+	local e=()
+	while IFS= read -r line; do e+=("$line"); done < <(envs)
+	(
+		cd "$RUN/work/$name" &&
+			run_pty "$out" env "${e[@]}" ${extra[@]+"${extra[@]}"} "$BASH" "$script" ${args[@]+"${args[@]}"}
+		echo "$RC" >"$RUN/rc"
+	)
+	RC=$(cat "$RUN/rc")
+}
+
+# ex_plain OUT NAME SCRIPT [VAR=value]... -- args... - the same, without a terminal.
+ex_plain() {
+	local out=$1 name=$2 script=$3 extra=() args=()
+	shift 3
+	while [ $# -gt 0 ] && [ "$1" != -- ]; do
+		extra+=("$1")
+		shift
+	done
+	if [ "${1:-}" = -- ]; then
+		shift
+	fi
+	args=("$@")
+	local e=()
+	while IFS= read -r line; do e+=("$line"); done < <(envs)
+	(
+		cd "$RUN/work/$name" &&
+			run_to 60 "$out" env "${e[@]}" ${extra[@]+"${extra[@]}"} "$BASH" "$script" ${args[@]+"${args[@]}"}
+		echo "$RC" >"$RUN/rc"
+	)
+	RC=$(cat "$RUN/rc")
+}
+
+# The tests that need a terminal; without a usable `script` they are skipped, and
+# test_pty_available says so loudly.
+PTY_TESTS="test_live_success test_live_notify_on test_live_failure test_live_sigint test_ascii_fallback
+	test_live_unicode_and_colour test_plain_on_a_terminal test_skip test_suspend_resume test_wait
+	test_pause test_counter test_exit_hooks test_summary_extras test_vendor"
+
+EXAMPLE=$FIX/example/deploy.sh
+FEATURES=$FIX/features.sh
+
+# one_bell_last FILE - exactly one BEL, and it is the last byte.
+one_bell_last() {
+	assert_eq "BEL count" 1 "$(count_byte "$1" '\007')"
+	assert_eq "last byte is BEL" 07 "$(last_byte "$1")"
+}
+
+# osc_ends_in_st FILE - at least one OSC was sent, and each ends in ESC \, none in BEL.
+osc_ends_in_st() {
+	local opened closed bad
+	opened=$(LC_ALL=C grep -ao $'\033\\]' "$1" | wc -l | tr -d ' ')
+	closed=$(LC_ALL=C grep -ao $'\033\\][^\a\033]*\033\\\\' "$1" | wc -l | tr -d ' ')
+	bad=$(LC_ALL=C grep -ac $'\033\\][^\033\a]*\a' "$1" || true)
+	assert_true "some OSC sent" test "$opened" -gt 0
+	assert_eq "OSC opened vs closed with ST" "$opened" "$closed"
+	assert_eq "OSC ended by BEL" 0 "$bad"
+}
+
+state_dir_of() { # the one run directory of the example project in this run
+	local d
+	for d in "$RUN"/state/*-deploy/*/20*; do
+		if [ -d "$d" ]; then
+			echo "$d"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# --- tests: the live view ---------------------------------------------------------
+
+test_pty_available() {
+	assert_true "a pty harness works (script flavour: ${PTY:-none})" test -n "$PTY"
+}
+
+test_live_success() {
+	new_run example
+	ex_pty "$RUN/o" example "$EXAMPLE" PROFILE=docker
+	assert_eq "exit code" 0 "$RC"
+	one_bell_last "$RUN/o"
+	assert_has "$RUN/o" Backend
+	assert_has "$RUN/o" Frontend
+	assert_has "$RUN/o" "Go live"
+	assert_has "$RUN/o" "Deployed example.test"
+	assert_has "$RUN/o" "nothing to install" "composer summary"
+	assert_has "$RUN/o" "1 restarted" "workers summary"
+	assert_has "$RUN/o" Links
+	assert_has "$RUN/o" http://localhost:8100
+	assert_has "$RUN/o" http://localhost:8025/mailpit/
+	assert_has "$RUN/o" "shared inbox"
+	assert_has "$RUN/o" 127.0.0.1:5433
+	assert_lacks "$RUN/o" Empty "a link without a URL is dropped"
+	assert_lacks "$RUN/o" "from a tool" "a tool's OSC title"
+	assert_lacks "$RUN/o" "title two" "a tool's ST-ended title"
+	assert_lacks "$RUN/o" $'\033]777;' "desktop notification is off by default"
+	osc_ends_in_st "$RUN/o"
+	# The block order: summary, then Links, then the bell.
+	local a b c
+	a=$(offset "$RUN/o" "Deployed example.test")
+	b=$(offset "$RUN/o" "Links")
+	c=$(offset "$RUN/o" "http://localhost:8100")
+	assert_true "Links after the summary" test "$b" -gt "$a"
+	assert_true "URL after the Links heading" test "$c" -gt "$b"
+	# The tool's output is in the step logs, not on the terminal.
+	local d
+	d=$(state_dir_of)
+	assert_has "$d/pull.log" "Already up to date."
+	assert_has "$d/composer.log" "Nothing to install"
+	assert_true "timings were written" test -s "$RUN/state/example-deploy/example/timings"
+}
+
+test_live_notify_on() {
+	new_run example
+	ex_pty "$RUN/o" example "$EXAMPLE" UI_NOTIFY=1
+	assert_eq "exit code" 0 "$RC"
+	assert_has "$RUN/o" $'\033]777;notify;example;' "OSC 777 with UI_NOTIFY=1"
+	osc_ends_in_st "$RUN/o"
+	one_bell_last "$RUN/o"
+}
+
+test_live_failure() {
+	new_run example
+	ex_pty "$RUN/o" example "$EXAMPLE" PROFILE=docker EX_FAIL=3
+	assert_eq "exit code is the failing step's" 3 "$RC"
+	assert_has "$RUN/o" "Deploy failed"
+	assert_has "$RUN/o" "Building frontend assets"
+	assert_has "$RUN/o" "building client" "log tail"
+	assert_lacks "$RUN/o" "Deployed example.test"
+	assert_lacks "$RUN/o" Links "no Links block after a failure"
+	assert_lacks "$RUN/o" http://localhost:8100
+	one_bell_last "$RUN/o"
+	osc_ends_in_st "$RUN/o"
+}
+
+test_live_sigint() {
+	new_run example
+	ex_pty "$RUN/o" example "$EXAMPLE" EX_SIGINT=1 EX_PIDFILE="$RUN/out/pid"
+	assert_eq "exit code" 130 "$RC"
+	assert_has "$RUN/o" "Deploy aborted"
+	assert_lacks "$RUN/o" Links
+	one_bell_last "$RUN/o"
+	local pid sleeper
+	sleep 1
+	pid=$(cat "$RUN/out/pid" 2>/dev/null || echo 0)
+	sleeper=$(cat "$RUN/out/pid.sleep" 2>/dev/null || echo 0)
+	assert_true "the step's process is gone" test "$pid" != 0
+	assert_true "the step's process is killed" bash -c '! kill -0 "$1" 2>/dev/null' _ "$pid"
+	assert_true "the step's child is killed" bash -c '! kill -0 "$1" 2>/dev/null' _ "$sleeper"
+}
+
+test_ascii_fallback() {
+	new_run example
+	ex_pty "$RUN/o" example "$EXAMPLE" PROFILE=docker LC_ALL=C
+	assert_eq "exit code" 0 "$RC"
+	assert_eq "bytes above 127" 0 "$(LC_ALL=C grep -ac $'[\x80-\xff]' "$RUN/o" || true)"
+	assert_has "$RUN/o" "Deployed example.test"
+	assert_has "$RUN/o" Links
+	one_bell_last "$RUN/o"
+
+	new_run example
+	ex_pty "$RUN/o" example "$EXAMPLE" PROFILE=docker NO_COLOR=1
+	assert_eq "exit code (NO_COLOR)" 0 "$RC"
+	assert_eq "bytes above 127 (NO_COLOR)" 0 "$(LC_ALL=C grep -ac $'[\x80-\xff]' "$RUN/o" || true)"
+	assert_eq "colour sequences (NO_COLOR)" 0 "$(LC_ALL=C grep -ac $'\033\\[[0-9;]*m' "$RUN/o" || true)"
+	assert_has "$RUN/o" "Deployed example.test"
+	one_bell_last "$RUN/o"
+}
+
+test_live_unicode_and_colour() {
+	new_run example
+	ex_pty "$RUN/o" example "$EXAMPLE" PROFILE=docker
+	assert_has "$RUN/o" "✓" "unicode check mark"
+	assert_has "$RUN/o" "●" "links bullet"
+	assert_has "$RUN/o" $'\033[34;4mhttp://localhost:8100' "underlined blue URL"
+}
+
+# --- tests: plain mode and dry runs --------------------------------------------------
+
+test_plain_not_a_terminal() {
+	new_run example
+	# Plain mode streams a tool's output as it is (a tool's own escape codes and bell are
+	# its business there; only the live view guarantees one bell), so the tools are quiet.
+	ex_plain "$RUN/o" example "$EXAMPLE" PROFILE=docker EX_PULL=stub-composer
+	assert_eq "exit code" 0 "$RC"
+	assert_eq "escape bytes" 0 "$(count_byte "$RUN/o" '\033')"
+	assert_eq "BEL bytes" 0 "$(count_byte "$RUN/o" '\007')"
+	assert_has "$RUN/o" "▸ Pulling latest code" "step banner"
+	assert_has "$RUN/o" "Nothing to install, update or remove" "streamed tool output"
+	assert_has "$RUN/o" "Deployed example.test"
+	assert_has "$RUN/o" "nothing to install"
+	assert_has "$RUN/o" Links
+	assert_has "$RUN/o" "Mailpit"
+	assert_has "$RUN/o" "http://localhost:8025/mailpit/"
+	# The step logs hold the output, as in live mode.
+	assert_has "$(state_dir_of)/build.log" "building client"
+}
+
+test_plain_on_a_terminal() {
+	new_run example
+	ex_pty "$RUN/o" example "$EXAMPLE" PROFILE=host-prod EX_PULL=stub-composer -- --plain
+	assert_eq "exit code" 0 "$RC"
+	assert_has "$RUN/o" "▸" "step banner"
+	assert_has "$RUN/o" "Building frontend assets"
+	assert_has "$RUN/o" "building client" "streamed tool output"
+	assert_lacks "$RUN/o" $'\033[?2026h' "no redrawn block"
+	assert_has "$RUN/o" "https://example.test"
+	assert_has "$RUN/o" "health: /up"
+	one_bell_last "$RUN/o"
+	new_run example
+	ex_pty "$RUN/o" example "$EXAMPLE" TERM=dumb EX_PULL=stub-composer
+	assert_eq "exit code (TERM=dumb)" 0 "$RC"
+	assert_lacks "$RUN/o" $'\033[?2026h' "TERM=dumb is plain"
+	assert_eq "no escape bytes (TERM=dumb)" 0 "$(count_byte "$RUN/o" '\033')"
+	one_bell_last "$RUN/o"
+}
+
+test_plain_failure() {
+	new_run example
+	ex_plain "$RUN/o" example "$EXAMPLE" EX_FAIL=5 EX_PULL=stub-composer
+	assert_eq "exit code" 5 "$RC"
+	assert_has "$RUN/o" "Deploy failed at Building frontend assets"
+	assert_lacks "$RUN/o" Links
+	assert_eq "BEL bytes" 0 "$(count_byte "$RUN/o" '\007')"
+}
+
+test_dry_run() {
+	new_run example
+	ex_plain "$RUN/o" example "$EXAMPLE" PROFILE=docker -- --dry-run
+	assert_eq "exit code" 0 "$RC"
+	assert_has "$RUN/o" "[dry-run]"
+	assert_has "$RUN/o" "Links:"
+	assert_has "$RUN/o" "http://localhost:8100"
+	assert_eq "escape bytes" 0 "$(count_byte "$RUN/o" '\033')"
+	assert_true "no state directory in a dry run" test ! -d "$RUN/state/example-deploy"
+	new_run example
+	ex_plain "$RUN/o" example "$FEATURES" EX_DRY=1 -- skip
+	assert_eq "exit code (steps without ui_init)" 0 "$RC"
+	assert_has "$RUN/o" "dry-run capture ran"
+}
+
+test_links_per_profile() {
+	new_run example
+	ex_plain "$RUN/o" example "$EXAMPLE" PROFILE=host-prod
+	assert_has "$RUN/o" "https://example.test"
+	assert_lacks "$RUN/o" "localhost:8025" "production prints no local links"
+	assert_lacks "$RUN/o" "127.0.0.1:5433"
+	new_run example
+	ex_plain "$RUN/o" example "$EXAMPLE" PROFILE=host-dev
+	assert_has "$RUN/o" "http://example.test:8000"
+	assert_lacks "$RUN/o" "https://example.test"
+}
+
+# --- tests: the added features ----------------------------------------------------------
+
+test_skip() {
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" -- skip
+	assert_eq "exit code" 0 "$RC"
+	assert_has "$RUN/o" "no database here" "the reason is in the summary"
+	assert_has "$RUN/o" "↷" "skip glyph"
+	assert_has "$RUN/o" "Beta"
+	one_bell_last "$RUN/o"
+	# A skipped step is not timed: its id is not in the timings file.
+	assert_lacks "$RUN/state/features-deploy/features/timings" "b "
+	assert_has "$RUN/state/features-deploy/features/timings" "a "
+
+	new_run features
+	ex_plain "$RUN/o" features "$FEATURES" EX_LIVE=0 -- skip
+	assert_has "$RUN/o" "skipped: no database here"
+}
+
+test_suspend_resume() {
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" -- suspend
+	assert_eq "exit code" 0 "$RC"
+	assert_has "$RUN/o" PROMPT-OUT "stdout while suspended reaches the terminal"
+	assert_has "$RUN/o" PROMPT-ERR "stderr while suspended reaches the terminal"
+	assert_lacks "$RUN/o" HIDDEN-OUT "stdout after resume goes to the log"
+	assert_lacks "$RUN/o" HIDDEN-ERR "stderr after resume goes to the log"
+	assert_has "$(state_dir_of)/deploy.log" HIDDEN-OUT
+	assert_has "$(state_dir_of)/deploy.log" HIDDEN-ERR
+	one_bell_last "$RUN/o"
+	osc_ends_in_st "$RUN/o"
+}
+
+test_wait() {
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" -- wait
+	assert_eq "exit code" 0 "$RC"
+	assert_eq "stdout passes through" probe-ok "$(cat "$RUN/out/wait-result")"
+	assert_eq "status passes through" 7 "$(cat "$RUN/out/wait-rc")"
+	assert_lacks "$RUN/o" probe-ok "the probe's stdout never reaches the terminal"
+	assert_lacks "$RUN/o" probe-err
+	assert_has "$(state_dir_of)/deploy.log" probe-err "stderr goes to the log"
+	local frames
+	frames=$(LC_ALL=C grep -ao $'\033\\[?2026h' "$RUN/o" | wc -l | tr -d ' ')
+	assert_true "the view kept drawing while waiting ($frames frames)" test "$frames" -ge 8
+	one_bell_last "$RUN/o"
+
+	new_run features
+	ex_plain "$RUN/o" features "$FEATURES" EX_LIVE=0 -- wait
+	assert_eq "plain: stdout passes through" probe-ok "$(cat "$RUN/out/wait-result")"
+	assert_eq "plain: status passes through" 7 "$(cat "$RUN/out/wait-rc")"
+}
+
+test_pause() {
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" -- pause
+	assert_eq "exit code" 0 "$RC"
+	local frames
+	frames=$(LC_ALL=C grep -ao $'\033\\[?2026h' "$RUN/o" | wc -l | tr -d ' ')
+	assert_true "ui_pause 1 redraws ($frames frames)" test "$frames" -ge 9
+	one_bell_last "$RUN/o"
+}
+
+test_counter() {
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" -- counter
+	assert_eq "exit code" 0 "$RC"
+	assert_has "$RUN/o" "[1/3] Alpha"
+	assert_has "$RUN/o" "[3/3] Gamma"
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" -- skip
+	assert_lacks "$RUN/o" "[1/3]" "no counter unless UI_COUNTER=1"
+}
+
+test_exit_hooks() {
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" -- skip
+	assert_has "$RUN/out/exit-ran" ran "ui_on_exit_add ran on success"
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" -- fail
+	assert_eq "exit code" 4 "$RC"
+	assert_has "$RUN/out/exit-ran" ran "ui_on_exit_add ran on failure"
+	assert_has "$RUN/o" "boom on stderr" "the failing step's log tail"
+	assert_eq "ran once" 1 "$(wc -l <"$RUN/out/exit-ran" | tr -d ' ')"
+}
+
+test_summary_extras() {
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" -- summary
+	assert_eq "exit code" 0 "$RC"
+	assert_has "$RUN/o" "Workers restarted features.test" "UI_LABEL in the title"
+	assert_has "$RUN/o" "abc123" "ui_summary_line value"
+	assert_has "$RUN/o" "Nuxt id" "ui_summary_line key"
+	local s l t
+	s=$(offset "$RUN/o" "Workers restarted features.test")
+	l=$(offset "$RUN/o" "http://features.test")
+	t=$(offset "$RUN/o" "TRAILER-LINE")
+	assert_true "links after the summary" test "$l" -gt "$s"
+	assert_true "trailer after the links" test "$t" -gt "$l"
+	one_bell_last "$RUN/o"
+	assert_true "the bell comes after the trailer" test "$(offset "$RUN/o" $'\a')" -gt "$t"
+}
+
+# --- tests: units ---------------------------------------------------------------------------
+
+# in_lib 'script' - run a snippet with the core sourced, in a fresh bash, strict mode on.
+in_lib() {
+	"$BASH" -c 'set -euo pipefail; . "$1"; shift; eval "$1"' _ "${LIB_UNDER_TEST:-$LIB}" "$1"
+}
+
+test_bar_capped_at_99() {
+	assert_eq "all steps done, not finished" 99 "$(in_lib '
+		ui_plan a Code A 2; ui_plan b Code B 3
+		ui_set STATE a done; ui_set STATE b done
+		ui_clock; ui_progress; echo $UI_PCT')"
+	assert_eq "all steps done, finished" 100 "$(in_lib '
+		ui_plan a Code A 2; ui_plan b Code B 3
+		ui_set STATE a done; ui_set STATE b done
+		UI_FINAL=1; ui_clock; ui_progress; echo $UI_PCT')"
+	assert_eq "half done" 40 "$(in_lib '
+		ui_plan a Code A 2; ui_plan b Code B 3
+		ui_set STATE a done
+		ui_clock; ui_progress; echo $UI_PCT')"
+	assert_eq "never backwards" 99 "$(in_lib '
+		ui_plan a Code A 2; ui_plan b Code B 3
+		ui_set STATE a done; ui_set STATE b done
+		ui_clock; ui_progress; ui_set STATE b pending; ui_progress; echo $UI_PCT')"
+	assert_eq "a skipped step takes no time" 99 "$(in_lib '
+		ui_plan a Code A 2; ui_plan b Code B 30
+		ui_set STATE a done; ui_set STATE b skip
+		ui_clock; ui_progress; echo $UI_PCT')"
+	assert_eq "no steps" 0 "$(in_lib 'ui_clock; ui_progress; echo $UI_PCT')"
+}
+
+test_step_ids() {
+	assert_eq "a bad id is refused" refused "$(in_lib 'ui_plan Bad-id Code X 1 2>/dev/null || echo refused')"
+	assert_eq "the state dir needs UI_NAME" refused "$(in_lib 'UI_NAME=; (ui_init 0 h p x) >/dev/null 2>&1 || echo refused')"
+}
+
+test_links_api() {
+	assert_eq "ui_link and the preview" "Links:
+  A           http://a
+  Long label  http://b  a note" "$(in_lib 'ui_link A http://a; ui_link "Long label" http://b "a note"; ui_link Skipped ""; ui_links_preview')"
+	assert_eq "ui_links runs once, with the profile" "Links:
+  Only  http://x/prod" "$(in_lib 'ui_links() { ui_link Only "http://x/$UI_PROFILE"; }; ui_links_preview prod >/dev/null; ui_links_preview prod2')"
+}
+
+test_summarisers() {
+	f() { printf '%s' "$2" | in_lib "ui_summarise_$1"; }
+	assert_eq "composer, nothing" "nothing to install" "$(f composer $'Installing dependencies\nNothing to install, update or remove\n')"
+	assert_eq "composer, operations" "1 install, 2 updates, 0 removals" "$(f composer $'Package operations: 1 install, 2 updates, 0 removals\n  - Upgrading x/y\n')"
+	assert_eq "composer, unknown" done "$(f composer $'something unrecognised\n')"
+	assert_eq "yarn, up to date" "up to date" "$(f yarn $'success Already up-to-date.\nDone in 0.52s.\n')"
+	assert_eq "yarn, installed" "packages installed" "$(f yarn $'[4/5] Linking dependencies...\nDone in 9.1s.\n')"
+	assert_eq "npm, added" "212 packages" "$(f npm $'added 212 packages, and audited 213 packages in 4s\n')"
+	assert_eq "npm, unknown" done "$(f npm $'whatever\n')"
+	assert_eq "migrate, laravel nothing" "none pending" "$(f migrate $'\n   INFO  Nothing to migrate.\n')"
+	assert_eq "migrate, laravel ran" "2 ran" "$(f migrate $'  2026_12_01_x ........ 12.40ms DONE\n  2026_12_02_y ........ 3.10ms DONE\n')"
+	assert_eq "migrate, sqlx nothing" "none pending" "$(f migrate $'No pending migrations\n')"
+	assert_eq "migrate, sqlx ran" "3 ran" "$(f migrate $'applied: 3 migrations ran\n')"
+	assert_eq "migrate, unknown" done "$(f migrate $'x\n')"
+	assert_eq "cargo, up to date" "up to date" "$(f cargo $'    Finished release [optimized] target(s) in 0.2s\n')"
+	assert_eq "cargo, compiled" "2 crates compiled in 1m 12s" "$(f cargo $'   Compiling a v1\n   Compiling b v2\n    Finished release [optimized] target(s) in 1m 12s\n')"
+	assert_eq "cargo, one" "1 crate compiled in 3s" "$(f cargo $'   Compiling a v1\n    Finished dev target(s) in 3s\n')"
+	assert_eq "vite, client + SSR" "client + SSR, 4566 modules" "$(f vite $'vite building client environment\n✓ 4566 modules transformed.\nvite building ssr environment\n✓ 1166 modules transformed.\n')"
+	assert_eq "vite, client" "client, 17 modules" "$(f vite $'building client environment\n✓ 17 modules transformed.\n')"
+	assert_eq "supervisor" "2 restarted, 1 signalled" "$(f supervisor $'a: stopped\na:a_00: started\na:a_01: started\nb: signalled\n')"
+	assert_eq "supervisor, nothing" "nothing restarted" "$(f supervisor $'nothing\n')"
+}
+
+# --- tests: bash 3.2 and static rules ------------------------------------------------------------
+
+# code_of FILE - the file without comment lines (the header names what it must not use).
+code_of() {
+	sed -e '/^[[:space:]]*#/d' "$1"
+}
+
+# forbid FILE WHAT ERE
+forbid() {
+	local hits
+	hits=$(code_of "$1" | LC_ALL=C grep -nE -- "$3" || true)
+	if [ -z "$hits" ]; then
+		_pass
+	else
+		_fail "$(basename "$1"): $2: $hits"
+	fi
+}
+
+check_bash32_rules() {
+	local f=$1
+	forbid "$f" "associative array or declare/local -g/-n" '(declare|local|typeset)[[:space:]]+-[a-zA-Z]*[Agn]'
+	forbid "$f" "mapfile/readarray" '(^|[^a-zA-Z_])(mapfile|readarray)([^a-zA-Z_]|$)'
+	forbid "$f" 'case-changing expansion' '\$\{[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?(,,?|\^\^?)[^}]*\}'
+	forbid "$f" 'GNU sed alternation \|' 'sed.*\\\|'
+	forbid "$f" '&>> or |&' '&>>|\|&'
+	forbid "$f" 'date %3N' '%3N'
+	forbid "$f" '\~ in a replacement (bash 3.2 keeps the backslash)' '/\\~[}/]'
+	forbid "$f" 'nested ${v:-/..} inside a substitution pattern' '\$\{[A-Za-z_][A-Za-z0-9_]*/[^}]*\$\{[^}]*:-'
+	forbid "$f" 'printf %(..)T (bash 4.2)' "%\\([^)]*\\)T"
+	forbid "$f" '${v@Q} transformations (bash 4.4)' '\$\{[A-Za-z_][A-Za-z0-9_]*@[QEPAa]\}'
+	forbid "$f" 'case fall-through ;;& (bash 4)' ';;&'
+	forbid "$f" '[[ -v ]] (bash 4.2)' '\[\[ +-v '
+	forbid "$f" 'wait -n (bash 4.3)' 'wait +-n'
+	forbid "$f" 'negative array index (bash 4.2)' '\[-[0-9]+\]'
+	forbid "$f" 'coproc' '(^|[^a-zA-Z_])coproc([^a-zA-Z_]|$)'
+	forbid "$f" 'sed -i (BSD needs an argument)' 'sed +-i'
+	forbid "$f" 'readlink -f' 'readlink +-f'
+	forbid "$f" 'grep -P' '(^|[^a-z])grep +(-[a-zA-Z]*)?P'
+}
+
+test_bash32_rules_lib() { check_bash32_rules "$LIB"; }
+test_bash32_rules_vendor() { check_bash32_rules "$VENDOR"; }
+
+test_syntax() {
+	local f
+	for f in "$LIB" "$VENDOR" "$ROOT/tests/run.sh" "$ROOT/tests/run-linux.sh" "$FIX/example/deploy.sh" "$FIX/example/deploy-ui.project.sh" "$FIX/features.sh"; do
+		assert_true "$BASH -n $(basename "$f")" "$BASH" -n "$f"
+	done
+	if [ -x /bin/bash ]; then
+		assert_true "/bin/bash -n deploy-ui.sh" /bin/bash -n "$LIB"
+	fi
+}
+
+test_version() {
+	assert_true "UI_VERSION is semver" in_lib '[[ "$UI_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+}
+
+# --- tests: bin/vendor ----------------------------------------------------------------------------
+
+test_vendor() {
+	new_run vendor
+	local proj=$RUN/proj copy
+	mkdir -p "$proj"
+	copy=$proj/bin/lib/deploy-ui.sh
+	"$VENDOR" "$proj" >"$RUN/v.out" 2>&1
+	assert_eq "vendor exit code" 0 "$?"
+	assert_true "the copy exists" test -f "$copy"
+	assert_has "$copy" "# Vendored from terje-web-tools/deploy-ui $(in_lib 'echo $UI_VERSION'). Do not edit this copy: change deploy-ui and run deploy-ui/bin/vendor <checkout>."
+	assert_eq "line 1 of the header" "# Vendored from" "$(sed -n 1p "$copy" | cut -c1-15)"
+	assert_eq "line 3 of the header" "# ---" "$(sed -n 3p "$copy")"
+	# The recipe the READMEs give a project's test: sha256 of everything after the first "# ---" line.
+	local want got
+	want=$(sed -n 's/^# deploy-ui-sha256: //p' "$copy")
+	got=$(awk 'f{print} /^# ---$/ && !f{f=1}' "$copy" | shasum_of)
+	assert_eq "recorded hash is the body's" "$want" "$got"
+	assert_eq "the body is the core, byte for byte" "$(shasum_of <"$LIB")" "$want"
+	assert_true "check passes" "$VENDOR" --check "$proj" >/dev/null
+	"$VENDOR" --check "$proj" >"$RUN/c.out" 2>&1
+	assert_has "$RUN/c.out" "current" "the check says it is current"
+
+	# The vendored copy works like the core.
+	LIB_UNDER_TEST=$copy
+	ex_pty "$RUN/o" vendor "$EXAMPLE" PROFILE=docker
+	assert_eq "the vendored copy runs the example" 0 "$RC"
+	assert_has "$RUN/o" "Deployed example.test"
+	assert_has "$RUN/o" Links
+	LIB_UNDER_TEST=''
+
+	# One byte changed in the body: the check fails and says so.
+	sed 's/ui_summarise_yarn/ui_summarise_yarm/' "$copy" >"$copy.new"
+	mv "$copy.new" "$copy"
+	"$VENDOR" --check "$proj" >"$RUN/c.out" 2>&1
+	assert_true "check fails after a hand edit" test "$?" -ne 0
+	assert_has "$RUN/c.out" "EDITED" "the check names the problem"
+
+	# Re-vendoring heals it, and a second project is checked in the same call.
+	"$VENDOR" "$proj" >/dev/null 2>&1
+	mkdir -p "$RUN/proj2"
+	"$VENDOR" "$RUN/proj2" >/dev/null 2>&1
+	assert_true "check of two projects" "$VENDOR" --check "$proj" "$RUN/proj2" >/dev/null
+	# One bad one among good ones fails the whole call.
+	printf '\n# extra\n' >>"$RUN/proj2/bin/lib/deploy-ui.sh"
+	"$VENDOR" --check "$proj" "$RUN/proj2" >"$RUN/c.out" 2>&1
+	assert_true "one edited copy fails the call" test "$?" -ne 0
+	# A missing copy fails too.
+	"$VENDOR" --check "$RUN/nowhere" >"$RUN/c.out" 2>&1
+	assert_true "a missing copy fails" test "$?" -ne 0
+}
+
+test_vendor_outdated() {
+	new_run vendor
+	local proj=$RUN/proj copy
+	mkdir -p "$proj"
+	"$VENDOR" "$proj" >/dev/null 2>&1
+	copy=$proj/bin/lib/deploy-ui.sh
+	# A copy that is intact but made from an older core: not an error, but reported.
+	local body hash
+	body=$RUN/body
+	awk 'f{print} /^# ---$/ && !f{f=1}' "$copy" | sed 's/^UI_VERSION="[^"]*"/UI_VERSION="0.0.1"/' >"$body"
+	hash=$(shasum_of <"$body")
+	{
+		echo "# Vendored from terje-web-tools/deploy-ui 0.0.1. Do not edit this copy: change deploy-ui and run deploy-ui/bin/vendor <checkout>."
+		echo "# deploy-ui-sha256: $hash"
+		echo "# ---"
+		cat "$body"
+	} >"$copy"
+	"$VENDOR" --check "$proj" >"$RUN/c.out" 2>&1
+	assert_eq "an outdated but intact copy passes" 0 "$?"
+	assert_has "$RUN/c.out" "outdated" "reported as outdated"
+}
+
+shasum_of() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum | cut -d' ' -f1
+	else
+		shasum -a 256 | cut -d' ' -f1
+	fi
+}
+
+# --- the driver ----------------------------------------------------------------------------------------
+
+main() {
+	local filter=${1:-} t n=0 total
+	echo "deploy-ui tests: $BASH ($BASH_VERSION), pty: ${PTY:-none}, $(uname -s)"
+	for t in $(declare -F | sed 's/^declare -f //' | grep '^test_' | sort); do
+		if [ -n "$filter" ] && [[ "$t" != *"$filter"* ]]; then
+			continue
+		fi
+		case " $PTY_TESTS " in
+		*" $t "*)
+			if [ -z "$PTY" ]; then
+				printf '  skip  %s (no pty)\n' "$t"
+				continue
+			fi
+			;;
+		esac
+		n=$((n + 1))
+		CUR=$t
+		printf '  run   %s\n' "$t"
+		(
+			"$t"
+		) || _fail "the test function itself failed (exit $?)"
+	done
+	total=$(wc -l <"$TMP/.pass" | tr -d ' ')
+	local failed
+	failed=$(wc -l <"$TMP/.fail" | tr -d ' ')
+	echo
+	echo "$n tests, $total assertions passed, $failed failed"
+	if [ "$failed" != 0 ]; then
+		cat "$TMP/.fail"
+		return 1
+	fi
+	return 0
+}
+
+main "$@"
