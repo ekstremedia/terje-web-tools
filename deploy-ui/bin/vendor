@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# deploy-ui/bin/vendor - copy the deploy-ui core into a project, or check that
+# a project's copy has not been edited by hand.
+#
+#   deploy-ui/bin/vendor <project-dir>            write <project-dir>/bin/lib/deploy-ui.sh
+#   deploy-ui/bin/vendor --check <project-dir>... verify each copy against its own hash,
+#                                                 and say whether it is the current version
+#
+# The copy is a three-line header and then the core, byte for byte:
+#
+#   # Vendored from terje-web-tools/deploy-ui <version>. Do not edit this copy: change deploy-ui and run deploy-ui/bin/vendor <checkout>.
+#   # deploy-ui-sha256: <hex>
+#   # ---
+#   <the core>
+#
+# <hex> is the sha256 of everything after the first line that is exactly
+# `# ---`. A project's own test recomputes it (see README.md, "Drift check").
+#
+# --check exits 1 when a copy is missing, has no header, or its body does not
+# match its hash (a hand edit). A copy that is intact but older than this
+# repo's core is reported as outdated and does not fail the check.
+#
+# bash 3.2 and BSD tools (macOS), and GNU (Linux): `shasum -a 256` or `sha256sum`.
+
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+core=$here/../lib/deploy-ui.sh
+dest=bin/lib/deploy-ui.sh
+
+usage() {
+	cat >&2 <<'EOF'
+usage: vendor <project-dir>
+       vendor --check <project-dir>...
+EOF
+	exit 2
+}
+
+# sha256 of stdin, hex only.
+sha() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum | cut -d' ' -f1
+	else
+		shasum -a 256 | cut -d' ' -f1
+	fi
+}
+
+# body FILE - everything after the first line that is exactly `# ---`.
+body() {
+	awk 'f{print} /^# ---$/ && !f{f=1}' "$1"
+}
+
+version_of() {
+	sed -n 's/^UI_VERSION="\([^"]*\)".*/\1/p' "$1" | head -n 1
+}
+
+do_vendor() {
+	local project=$1 target version hash
+	if [ ! -d "$project" ]; then
+		echo "vendor: $project is not a directory" >&2
+		exit 1
+	fi
+	target=$project/$dest
+	version=$(version_of "$core")
+	hash=$(sha <"$core")
+	mkdir -p "$project/bin/lib"
+	{
+		echo "# Vendored from terje-web-tools/deploy-ui $version. Do not edit this copy: change deploy-ui and run deploy-ui/bin/vendor <checkout>."
+		echo "# deploy-ui-sha256: $hash"
+		echo '# ---'
+		cat "$core"
+	} >"$target.tmp"
+	mv -f "$target.tmp" "$target"
+	echo "vendored deploy-ui $version into $target"
+}
+
+# check_one PROJECT - prints one line; returns 1 for a problem.
+check_one() {
+	local project=$1 file recorded actual vendored current
+	file=$project/$dest
+	if [ ! -f "$file" ]; then
+		echo "MISSING   $file"
+		return 1
+	fi
+	recorded=$(sed -n 's/^# deploy-ui-sha256: //p' "$file" | head -n 1)
+	if [ -z "$recorded" ] || ! grep -q '^# ---$' "$file"; then
+		echo "NO HEADER $file (not made by deploy-ui/bin/vendor)"
+		return 1
+	fi
+	actual=$(body "$file" | sha)
+	if [ "$recorded" != "$actual" ]; then
+		echo "EDITED    $file: the body does not match its recorded hash. Revert the edit; change deploy-ui and run deploy-ui/bin/vendor $project"
+		return 1
+	fi
+	vendored=$(sed -n 's/^# Vendored from terje-web-tools\/deploy-ui \([^ ]*\)\. .*/\1/p' "$file" | head -n 1)
+	current=$(version_of "$core")
+	if [ "$recorded" = "$(sha <"$core")" ]; then
+		echo "ok        $file: current (deploy-ui $current)"
+	else
+		echo "ok        $file: outdated (vendored ${vendored:-?}, current $current): run deploy-ui/bin/vendor $project"
+	fi
+	return 0
+}
+
+if [ $# -eq 0 ]; then
+	usage
+fi
+
+if [ "$1" = --check ]; then
+	shift
+	if [ $# -eq 0 ]; then
+		usage
+	fi
+	status=0
+	for p in "$@"; do
+		check_one "$p" || status=1
+	done
+	exit "$status"
+fi
+
+if [ $# -ne 1 ] || [ "${1#-}" != "$1" ]; then
+	usage
+fi
+do_vendor "$1"
