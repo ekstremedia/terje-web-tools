@@ -24,7 +24,7 @@ if [ "${EX_DRY:-0}" = 1 ]; then
 	exit 0
 fi
 
-ui_init "${EX_LIVE:-1}" features.test host-dev 2222bbbb
+ui_init "${EX_LIVE:-1}" features.test host-dev "${EX_HEAD-2222bbbb}"
 ui_on_exit_add mark_exit
 
 case "$scenario" in
@@ -74,6 +74,55 @@ summary)
 	ui_link App http://features.test
 	ui_begin a "Alpha"
 	capture sleep 0.3
+	;;
+skip_active)
+	ui_begin a "Alpha"
+	capture sleep 0.3
+	ui_begin b "Beta"
+	ui_skip b "nothing to do"
+	ui_begin c "Gamma"
+	capture sleep 0.3
+	;;
+problem)
+	UI_TRAILER=trailer
+	ui_link App http://features.test
+	ui_begin a "Alpha"
+	capture sleep 0.3
+	ui_begin b "Beta"
+	capture sleep 0.3
+	ui_step_failed b "restart failed (exit 3)"
+	ui_begin c "Gamma"
+	capture sleep 0.3
+	;;
+nocommits)
+	UI_SHOW_COMMITS=0
+	ui_begin a "Alpha"
+	capture sleep 0.3
+	;;
+newcommits)
+	UI_SHOW_COMMITS=0
+	UI_HEAD_AFTER=3333cccc
+	UI_COMMITS=2
+	ui_begin a "Alpha"
+	capture sleep 0.3
+	;;
+chain)
+	chain() {
+		false || return
+		echo ran >"$EX_OUT/chain"
+	}
+	ui_begin a "Alpha"
+	capture chain
+	echo ok >"$EX_OUT/after"
+	;;
+naive)
+	naive() {
+		false
+		echo ran >"$EX_OUT/naive"
+	}
+	ui_begin a "Alpha"
+	capture naive
+	echo ok >"$EX_OUT/after"
 	;;
 fail)
 	ui_begin a "Alpha"

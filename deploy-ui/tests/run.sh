@@ -203,7 +203,8 @@ ex_plain() {
 # test_pty_available says so loudly.
 PTY_TESTS="test_live_success test_live_notify_on test_live_failure test_live_sigint test_ascii_fallback
 	test_live_unicode_and_colour test_plain_on_a_terminal test_skip test_suspend_resume test_wait
-	test_pause test_counter test_exit_hooks test_summary_extras test_vendor"
+	test_pause test_counter test_exit_hooks test_summary_extras test_vendor test_skip_active test_step_failed
+	test_capture_chain"
 
 EXAMPLE=$FIX/example/deploy.sh
 FEATURES=$FIX/features.sh
@@ -558,6 +559,109 @@ test_step_ids() {
 	assert_eq "the state dir needs UI_NAME" refused "$(in_lib 'UI_NAME=; (ui_init 0 h p x) >/dev/null 2>&1 || echo refused')"
 }
 
+test_skip_active() {
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" -- skip_active
+	assert_eq "exit code" 0 "$RC"
+	assert_has "$RUN/o" "nothing to do" "the reason is in the summary"
+	assert_has "$RUN/o" $'\033[2m↷' "the running step ended as skipped, not done"
+	assert_has "$RUN/o" $'\033[2m↷\033[0m Beta' "the row is Beta, skipped, not overwritten by done"
+	one_bell_last "$RUN/o"
+	assert_lacks "$RUN/state/features-deploy/features/timings" "b " "a skipped step is not timed"
+	assert_has "$RUN/state/features-deploy/features/timings" "c " "the step after it still ran"
+
+	new_run features
+	ex_plain "$RUN/o" features "$FEATURES" EX_LIVE=0 -- skip_active
+	assert_has "$RUN/o" "skipped: nothing to do"
+	assert_has "$RUN/o" "nothing to do" "the summary row"
+	assert_lacks "$RUN/state/features-deploy/features/timings" "b "
+}
+
+test_step_failed() {
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" -- problem
+	assert_eq "exit code is 1" 1 "$RC"
+	assert_has "$RUN/o" "Deployed features.test in" "the success summary"
+	assert_has "$RUN/o" ", 1 problem" "the title names the problem"
+	assert_lacks "$RUN/o" "Deploy failed" "it is not a fatal failure"
+	assert_has "$RUN/o" "restart failed (exit 3)" "the row's detail"
+	local reds
+	reds=$(LC_ALL=C grep -ao $'\033\\[31m✗\033\\[0m' "$RUN/o" | wc -l | tr -d ' ')
+	assert_true "a red x on the title and on the row ($reds)" test "$reds" -ge 2
+	assert_has "$RUN/o" "✗ Backend" "the tab shows x"
+	assert_has "$RUN/o" "Gamma" "the next step still ran"
+	assert_has "$RUN/state/features-deploy/features/timings" "c " "the next step was timed"
+	assert_has "$RUN/o" Links "links are still printed"
+	assert_has "$RUN/o" http://features.test
+	assert_has "$RUN/o" TRAILER-LINE "the trailer is still printed"
+	local t l r
+	t=$(offset "$RUN/o" "Deployed features.test in")
+	l=$(offset "$RUN/o" "http://features.test")
+	r=$(offset "$RUN/o" "TRAILER-LINE")
+	assert_true "links after the summary" test "$l" -gt "$t"
+	assert_true "trailer after the links" test "$r" -gt "$l"
+	one_bell_last "$RUN/o"
+	osc_ends_in_st "$RUN/o"
+	assert_eq "exit hooks ran once" 1 "$(wc -l <"$RUN/out/exit-ran" | tr -d ' ')"
+	assert_lacks "$RUN/state/features-deploy/features/timings" "b " "a failed step is not timed"
+
+	new_run features
+	ex_plain "$RUN/o" features "$FEATURES" EX_LIVE=0 -- problem
+	assert_eq "plain: exit code is 1" 1 "$RC"
+	assert_has "$RUN/o" ", 1 problem"
+	assert_has "$RUN/o" "restart failed (exit 3)"
+	assert_has "$RUN/o" http://features.test
+	assert_has "$RUN/o" TRAILER-LINE
+}
+
+test_show_commits() {
+	new_run features
+	ex_plain "$RUN/o" features "$FEATURES" EX_LIVE=0 -- summary
+	assert_has "$RUN/o" "2222bbbb, no new commits" "the default head line"
+	new_run features
+	ex_plain "$RUN/o" features "$FEATURES" EX_LIVE=0 EX_HEAD= -- nocommits
+	assert_eq "exit code" 0 "$RC"
+	assert_lacks "$RUN/o" "no new commits" "UI_SHOW_COMMITS=0 hides the head line"
+	assert_has "$RUN/o" "Deployed features.test"
+	assert_has "$RUN/o" "Alpha" "the rest of the summary is there"
+	new_run features
+	ex_plain "$RUN/o" features "$FEATURES" EX_LIVE=0 EX_HEAD=2222bbbb -- newcommits
+	assert_has "$RUN/o" "2222bbbb → 3333cccc, 2 new commits" "real commits are still shown"
+}
+
+test_capture_chain() {
+	# A multi-command function under `capture`: in plain mode it runs where bash ignores
+	# `set -e` (the README says to chain with `|| return`), in live mode `set -e` applies.
+	# `a || return` behaves the same in both: the function stops, capture fails, the script stops.
+	new_run features
+	ex_plain "$RUN/o" features "$FEATURES" EX_LIVE=0 -- chain
+	assert_eq "plain, || return: exit code" 1 "$RC"
+	assert_true "plain, || return: the function stopped" test ! -e "$RUN/out/chain"
+	assert_true "plain, || return: the script stopped" test ! -e "$RUN/out/after"
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" -- chain
+	assert_eq "live, || return: exit code" 1 "$RC"
+	assert_true "live, || return: the function stopped" test ! -e "$RUN/out/chain"
+	assert_true "live, || return: the script stopped" test ! -e "$RUN/out/after"
+	# Without it, plain mode carries on and live mode stops: the divergence the README warns about.
+	new_run features
+	ex_plain "$RUN/o" features "$FEATURES" EX_LIVE=0 -- naive
+	assert_eq "plain, bare: exit code" 0 "$RC"
+	assert_true "plain, bare: carries on past the failing command" test -e "$RUN/out/naive"
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" -- naive
+	assert_eq "live, bare: exit code" 1 "$RC"
+	assert_true "live, bare: stops at the failing command" test ! -e "$RUN/out/naive"
+}
+
+test_links_bare() {
+	assert_eq "--bare leaves out the heading" "  A           http://a
+  Long label  http://b  a note" "$(in_lib 'ui_link A http://a; ui_link "Long label" http://b "a note"; ui_links_preview --bare')"
+	assert_eq "--bare with a profile, either order" "  Only  http://x/prod" "$(in_lib 'ui_links() { ui_link Only "http://x/$UI_PROFILE"; }; ui_links_preview --bare prod')"
+	assert_eq "profile then --bare" "  Only  http://x/prod" "$(in_lib 'ui_links() { ui_link Only "http://x/$UI_PROFILE"; }; ui_links_preview prod --bare')"
+	assert_eq "no links, no output" "" "$(in_lib 'ui_links_preview --bare')"
+}
+
 test_links_api() {
 	assert_eq "ui_link and the preview" "Links:
   A           http://a
@@ -586,6 +690,9 @@ test_summarisers() {
 	assert_eq "vite, client + SSR" "client + SSR, 4566 modules" "$(f vite $'vite building client environment\n✓ 4566 modules transformed.\nvite building ssr environment\n✓ 1166 modules transformed.\n')"
 	assert_eq "vite, client" "client, 17 modules" "$(f vite $'building client environment\n✓ 17 modules transformed.\n')"
 	assert_eq "supervisor" "2 restarted, 1 signalled" "$(f supervisor $'a: stopped\na:a_00: started\na:a_01: started\nb: signalled\n')"
+	assert_eq "supervisor update: added" "2 restarted" "$(f supervisor $'web: added process group\nq: added process group\n')"
+	assert_eq "supervisor update: updated and restarted" "3 restarted" "$(f supervisor $'web: stopped\nweb: updated process group\nq: added process group\nq:q_00: started\n')"
+	assert_eq "supervisor update: removed only" "nothing restarted" "$(f supervisor $'old: stopped\nold: removed process group\n')"
 	assert_eq "supervisor, nothing" "nothing restarted" "$(f supervisor $'nothing\n')"
 }
 

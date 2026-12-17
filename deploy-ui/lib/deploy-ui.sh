@@ -49,7 +49,7 @@
 #   - BSD userland: no GNU `sed \|`, no `date +%N`/`%3N`, no `sed -i`, no
 #     `readlink -f`, no `grep -P`.
 
-UI_VERSION="1.0.0"
+UI_VERSION="1.1.0"
 
 # What a project sets (all optional except UI_NAME, which ui_init needs):
 UI_NAME=${UI_NAME:-}                # state directory and window title: nesthus, turlink, ...
@@ -61,6 +61,7 @@ UI_ASCII=${UI_ASCII:-0}             # 1: ASCII glyphs even in a UTF-8 terminal
 UI_TRAILER=${UI_TRAILER:-}          # name of a function whose output follows the links
 UI_HEAD_AFTER=${UI_HEAD_AFTER:-}    # commit after the pull, set by deploy.sh
 UI_COMMITS=${UI_COMMITS:-0}         # number of new commits, set by deploy.sh
+UI_SHOW_COMMITS=${UI_SHOW_COMMITS:-1}   # 0: a deploy that never pulls hides the "<sha>, no new commits" line
 
 UI_LIVE=0       # the redrawn block owns the terminal right now
 UI_VIEW=0       # live mode was chosen at ui_init (UI_LIVE is 0 while suspended)
@@ -68,6 +69,7 @@ UI_PAUSED=0     # ui_suspend is in effect
 UI_ACTIVE=0     # ui_init ran: logs, timings and the summary are in use
 UI_FINISHED=0   # ui_finish ran, so the EXIT trap has nothing left to report
 UI_FINAL=0      # the bar may show 100%
+UI_PROBLEMS=0   # steps marked with ui_step_failed
 UI_ABORTED=0    # Ctrl-C / SIGTERM
 UI_BELLED=0
 UI_RUN_DIR=''
@@ -372,13 +374,19 @@ ui_begin() {
 }
 
 # ui_skip ID WHY - ID is not run this time. It stays in the summary with WHY
-# and a `-` for its time, takes no time from the bar, and does not begin or end
-# any step. Call it where ui_begin would have been.
+# and a `-` for its time, and takes no time from the bar. Call it where ui_begin
+# would have been, or right after `ui_begin ID` when the step finds out it has
+# nothing to do: then ID is the running step and it ends here, as skipped. For
+# any other step it does not begin or end anything.
 ui_skip() {
 	local id=$1
 	ui_get STATE "$id"
 	if [ -z "$UI_V" ]; then
 		ui_plan "$id" "${UI_TABS[0]}" "$id" 1
+	fi
+	if [ "$UI_STEP" = "$id" ]; then
+		UI_STEP=''
+		UI_STEP_LOG=''
 	fi
 	ui_set STATE "$id" skip
 	ui_set DETAIL "$id" "$2"
@@ -389,6 +397,37 @@ ui_skip() {
 	fi
 }
 
+# ui_step_failed ID WHY - ID did not work, but the run goes on (a worker restart
+# or a health check that fails after the code is already live). Its summary row
+# is a red `x` with WHY as the detail, its tab shows `x`, and ui_finish then
+# prints the whole summary with the problem in the title, still prints the links
+# and the trailer, rings the one bell, and exits 1. If ID is the running step it
+# ends here; otherwise nothing begins or ends. A failure that should stop the
+# run is just a failing `capture` (or `exit`), as before.
+ui_step_failed() {
+	local id=$1
+	ui_get STATE "$id"
+	if [ -z "$UI_V" ]; then
+		ui_plan "$id" "${UI_TABS[0]}" "$id" 1
+	fi
+	if [ "$UI_STEP" = "$id" ]; then
+		ui_clock
+		ui_set MS "$id" $((UI_NOW - UI_STEP_T0))
+		UI_STEP=''
+		UI_STEP_LOG=''
+	fi
+	ui_get STATE "$id"
+	if [ "$UI_V" != bad ]; then
+		UI_PROBLEMS=$((UI_PROBLEMS + 1))
+	fi
+	ui_set STATE "$id" bad
+	ui_set DETAIL "$id" "$2"
+	printf '  %sproblem:%s %s\n' "$U_BOLD" "$U_RESET" "$2" >&2
+}
+
+# ui_end_step - end the running step (done, or warn if it warned) and fill in its
+# summary line from its summariser. ui_begin and ui_finish call it; call it
+# yourself to close a step before work that belongs to no step.
 ui_end_step() {
 	local id=$UI_STEP detail log
 	if [ -z "$id" ]; then
@@ -561,13 +600,18 @@ ui_resolve_links() {
 	fi
 }
 
-# ui_links_preview [PROFILE] - the collected links as plain text on stdout,
-# for --dry-run (which never calls ui_init, hence the optional PROFILE).
+# ui_links_preview [--bare] [PROFILE] - the collected links as plain text on
+# stdout, for --dry-run (which never calls ui_init, hence the optional PROFILE)
+# and for `make urls`-style commands. --bare leaves out the "Links:" heading.
 ui_links_preview() {
-	local i n w=0
-	if [ -n "${1:-}" ]; then
-		UI_PROFILE=$1
-	fi
+	local i n w=0 bare=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--bare) bare=1 ;;
+		*) UI_PROFILE=$1 ;;
+		esac
+		shift
+	done
 	ui_resolve_links
 	n=${#UI_LINK_URLS[@]}
 	if [ "$n" = 0 ]; then
@@ -578,11 +622,13 @@ ui_links_preview() {
 			w=${#UI_LINK_LABELS[$i]}
 		fi
 	done
-	printf 'Links:\n'
+	if [ "$bare" = 0 ]; then
+		printf 'Links:\n'
+	fi
 	for ((i = 0; i < n; i++)); do
 		printf '  %-*s  %s' "$w" "${UI_LINK_LABELS[$i]}" "${UI_LINK_URLS[$i]}"
 		if [ -n "${UI_LINK_NOTES[$i]}" ]; then
-			printf '  %s' "${UI_LINK_NOTES[$i]}"
+			printf '  %s'"${UI_LINK_NOTES[$i]}"
 		fi
 		printf '\n'
 	done
@@ -752,7 +798,7 @@ ui_progress() {
 		est=${UI_V:-1000}
 		total=$((total + est))
 		case "$st" in
-		done | warn) done_ms=$((done_ms + est)) ;;
+		done | warn | bad) done_ms=$((done_ms + est)) ;;
 		active | fail)
 			elapsed=$((UI_NOW - UI_STEP_T0))
 			cap=$((est * 95 / 100))
@@ -791,7 +837,7 @@ ui_tab_state() {
 		ui_get STATE "$id"
 		st=${UI_V:-pending}
 		case "$st" in
-		fail)
+		fail | bad)
 			UI_TS=fail
 			return 0
 			;;
@@ -862,7 +908,10 @@ ui_draw() {
 	elapsed=$((UI_NOW - UI_T0))
 	remaining=$((UI_TOTAL_MS - UI_DONE_MS))
 
-	head="  ${U_BOLD}${UI_HOST}${U_RESET} ${U_DIM}${UI_S_SEP}${U_RESET} ${UI_PROFILE} ${U_DIM}${UI_S_SEP}${U_RESET} ${UI_HEAD_BEFORE:-?}"
+	head="  ${U_BOLD}${UI_HOST}${U_RESET} ${U_DIM}${UI_S_SEP}${U_RESET} ${UI_PROFILE}"
+	if [ "$UI_SHOW_COMMITS" != 0 ] || [ -n "$UI_HEAD_BEFORE" ]; then
+		head+=" ${U_DIM}${UI_S_SEP}${U_RESET} ${UI_HEAD_BEFORE:-?}"
+	fi
 	if [ -n "$UI_HEAD_AFTER" ] && [ "$UI_HEAD_AFTER" != "$UI_HEAD_BEFORE" ]; then
 		ui_plural "$UI_COMMITS" commit
 		head+=" ${UI_S_ARROW} ${UI_HEAD_AFTER} ${U_DIM}(${REPLY})${U_RESET}"
@@ -963,7 +1012,7 @@ ui_rows() {
 		detail=$UI_V
 		if [ -z "$detail" ]; then
 			case "$st" in
-			fail) detail=failed ;;
+			fail | bad) detail=failed ;;
 			*) detail=done ;;
 			esac
 		fi
@@ -1038,22 +1087,30 @@ ui_finish() {
 	ui_clear_block
 	ui_clock_text "$total"
 	title="${UI_LABEL} ${UI_HOST} in ${REPLY}"
-	if [ "$n" -gt 0 ]; then
-		glyph=$UI_S_WARN colour=$U_YELLOW
-		ui_plural "$n" warning
+	if [ "$UI_PROBLEMS" -gt 0 ]; then
+		glyph=$UI_S_FAIL colour=$U_RED
+		ui_plural "$UI_PROBLEMS" problem
 		title+=", ${REPLY}"
+	elif [ "$n" -gt 0 ]; then
+		glyph=$UI_S_WARN colour=$U_YELLOW
 	else
 		glyph=$UI_S_OK colour=$U_GREEN
 	fi
-	head="${UI_HEAD_BEFORE:-?}"
+	if [ "$n" -gt 0 ]; then
+		ui_plural "$n" warning
+		title+=", ${REPLY}"
+	fi
+	head=''
 	if [ -n "$UI_HEAD_AFTER" ] && [ "$UI_HEAD_AFTER" != "$UI_HEAD_BEFORE" ]; then
 		ui_plural "$UI_COMMITS" 'new commit'
-		head+=" ${UI_S_ARROW} ${UI_HEAD_AFTER}, ${REPLY}"
-	else
-		head+=", no new commits"
+		head="${UI_HEAD_BEFORE:-?} ${UI_S_ARROW} ${UI_HEAD_AFTER}, ${REPLY}"
+	elif [ "$UI_SHOW_COMMITS" != 0 ]; then
+		head="${UI_HEAD_BEFORE:-?}, no new commits"
 	fi
 	printf '\n  %s%s%s %s%s%s   %s%s%s\n' "$colour" "$glyph" "$U_RESET" "$U_BOLD" "$title" "$U_RESET" "$U_DIM" "$UI_PROFILE" "$U_RESET" >&3
-	printf '    %s%s%s\n' "$U_DIM" "$head" "$U_RESET" >&3
+	if [ -n "$head" ]; then
+		printf '    %s%s%s\n' "$U_DIM" "$head" "$U_RESET" >&3
+	fi
 	for ((i = 0; i < ${#UI_XKEYS[@]}; i++)); do
 		printf '    %s%-9s%s %s\n' "$U_DIM" "${UI_XKEYS[$i]}" "$U_RESET" "${UI_XVALS[$i]}" >&3
 	done
@@ -1069,13 +1126,22 @@ ui_finish() {
 	if [ -n "$UI_TRAILER" ]; then
 		"$UI_TRAILER" >&3 || true
 	fi
-	ui_osc '9;4;0'
+	if [ "$UI_PROBLEMS" -gt 0 ]; then
+		ui_osc '9;4;2;100'
+	else
+		ui_osc '9;4;0'
+	fi
 	ui_osc "2;${glyph} ${UI_NAME}: ${UI_LABEL} ${UI_S_SEP} ${UI_HOST}"
 	if [ "${UI_NOTIFY:-0}" = 1 ]; then
 		ui_osc "777;notify;${UI_NAME};${title}"
 	fi
 	UI_FINISHED=1
 	ui_close
+	# A step marked with ui_step_failed makes the deploy fail, after everything
+	# above has been said: the exit status is 1, the bell is already the last byte.
+	if [ "$UI_PROBLEMS" -gt 0 ]; then
+		exit 1
+	fi
 }
 
 # ui_fail RC - the end of a run that did not finish. No links: they would
@@ -1239,11 +1305,15 @@ ui_summarise_vite() {
 	fi
 }
 
-# `supervisorctl restart` output: "name: stopped" / "name: started" lines.
+# `supervisorctl restart` output ("name: stopped" / "name: started" lines) and
+# `supervisorctl update` output ("name: added process group", "name: updated
+# process group"): started, added and updated programs all count as restarted.
 ui_summarise_supervisor() {
-	local s started signalled out
+	local s started added signalled out
 	s=$(tr -d '\r')
 	started=$(grep -c ': started$' <<<"$s" || true)
+	added=$(grep -c -e ': added process group$' -e ': updated process group$' <<<"$s" || true)
+	started=$((${started:-0} + ${added:-0}))
 	signalled=$(grep -c ': signalled$' <<<"$s" || true)
 	if [ "${started:-0}" = 0 ] && [ "${signalled:-0}" = 0 ]; then
 		echo 'nothing restarted'

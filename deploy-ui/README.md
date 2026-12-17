@@ -56,6 +56,15 @@ step's processes killed.
 Without UTF-8 in the locale, or with `NO_COLOR` set, or `UI_ASCII=1`, the glyphs fall back to ASCII (`v ! x - @ .`,
 a `=` bar, a `|/-\` spinner). Colour needs a terminal on stdout, no `NO_COLOR`, and a `TERM` that is not `dumb`.
 
+**Containers have no UTF-8 locale by default** (`LANG` unset, or `POSIX`), so a deploy run inside a container
+(`docker exec`, `docker compose exec`, a test run there) shows the ASCII glyphs even in a UTF-8 terminal. nesthus's
+tests hit this. To get the Unicode look, give the container a UTF-8 locale: `LANG=C.UTF-8` (Debian and Alpine images
+have it; no locale package needed) in the image's `ENV`, in the compose `environment:`, or in the command
+(`docker exec -e LC_ALL=C.UTF-8 ...`), or `export LC_ALL=C.UTF-8` in `deploy.sh` before sourcing the core (the core
+reads `LC_ALL`, then `LC_CTYPE`, then `LANG`, at source time and again in `ui_init`). Set the locale rather than
+forcing glyphs: it also makes the core's text trimming count characters, not bytes, so a long line cannot be cut in the
+middle of a multibyte character. A test that wants ASCII output sets `UI_ASCII=1`.
+
 ## The guarantees
 
 - **One bell.** Exactly one BEL (`\a`) is written, it is the last byte the run writes to the terminal, on success, on
@@ -86,6 +95,7 @@ Source order in a project's `deploy.sh`: the core, then the project file, then t
 | `UI_ASCII` | `0` | `1` forces the ASCII glyphs |
 | `UI_TRAILER` | none | name of a function whose stdout is printed after the Links block, before the bell (a health table) |
 | `UI_HEAD_AFTER`, `UI_COMMITS` | none, `0` | the commit after the pull and how many are new; set by `deploy.sh` after `git pull`, drawn in the header and as `Shipped` |
+| `UI_SHOW_COMMITS` | `1` | `0` for a deploy that never pulls: no `<sha>, no new commits` line in the summary, and no `?` in the header when `HEAD_BEFORE` is empty. New commits (`UI_HEAD_AFTER` set) are still shown |
 
 ### Functions a project calls
 
@@ -97,17 +107,19 @@ Source order in a project's `deploy.sh`: the core, then the project file, then t
 | `ui_begin ID TEXT` | where a step starts | ends the running step and starts `ID`; `TEXT` is shown while it runs (an unplanned `ID` is added to the first tab) |
 | `capture CMD...` | for every command of a step | live: runs it in the background with its output in the step log, redrawing until it exits; plain: streams it and tees it into the log. Returns the command's status. stdin is `/dev/null` in live mode |
 | `ui_detail ID TEXT` | any time | what the summary says about `ID`, overriding its summariser |
-| `ui_skip ID WHY` | where `ui_begin` would have been | the step is not run: summary row `↷ ... WHY` with `-` as time, no time on the bar. Does not begin or end any step |
+| `ui_skip ID WHY` | where `ui_begin` would have been, or right after `ui_begin ID` | the step is not run: summary row `↷ ... WHY` with `-` as time, no time on the bar. If `ID` is the running step (the step looked and found nothing to do) it ends here as skipped; for any other step nothing begins or ends |
+| `ui_step_failed ID WHY` | when a step did not work but the run should go on (a worker restart or health check failing after the code is live) | the row is a red `✗` with `WHY` as its detail, `ID`'s tab shows `✗`, the step is not timed. If `ID` is the running step it ends here. At `ui_finish`: the full success summary with the problem in the title (`✗ Deployed host in 0:12, 1 problem`, red), the Links and the trailer still printed, the one bell last, and **the script exits 1**. A failure that must stop the run is just a failing `capture` |
+| `ui_end_step` | rarely | ends the running step (done, or warn if it warned) and fills its summary line from `summarise_<id>`. `ui_begin` and `ui_finish` call it; call it yourself before work that belongs to no step |
 | `warn TEXT` | any time | a warning that is printed to the log, marks the running step's tab yellow and is repeated in the summary |
 | `ui_summary_line KEY VALUE` | before `ui_finish` | an extra line under the summary head (`Build 4f2a91`) |
 | `ui_link LABEL URL [NOTE]` | in `ui_links`, or any time before `ui_finish` | a line in the Links block; an empty `URL` is ignored; a URL starting `http(s)://` is underlined blue |
-| `ui_links_preview [PROFILE]` | in a dry run | prints the collected links as plain text (`Links:` and rows); calls `ui_links` first |
+| `ui_links_preview [--bare] [PROFILE]` | in a dry run, or a `make urls`-style command | prints the collected links as plain text (`Links:` and rows) on stdout; calls `ui_links` first; `--bare` leaves out the `Links:` heading; works without `ui_init` (give `PROFILE`) |
 | `ui_suspend` / `ui_resume` | around an interactive prompt | hands the terminal back (block cleared, cursor and wrap restored, stdout/stderr point at the terminal again), and takes it again. No-ops outside live mode |
 | `ui_wait CMD...` | a probe whose stdout you need | runs `CMD` (command or function, in a subshell) while the view keeps animating; its stdout is printed on `ui_wait`'s own stdout afterwards, so `x=$(ui_wait curl ...)` works; its stderr goes to the log; returns its status. Inside `CMD`, `ui_wait`, `ui_pause` and `capture` do not draw. Ctrl-C while inside `$(ui_wait ...)` lets `CMD` finish by itself |
 | `ui_pause SECS` | instead of `sleep` in a wait loop | sleeps while redrawing (whole seconds; anything else just sleeps) |
 | `ui_on_exit_add FN` | any time | run `FN` when the script exits, however it exits (kill a sudo keep-alive); runs from the exit trap with `set +e`, before the failure report |
-| `ui_finish` | last | success: summary, `Shipped`, warnings and log path, Links, trailer, title, then the bell. Failure and Ctrl-C do not call it: the lib-owned exit trap prints the failure view, **without** links, then the bell |
-| `ui_summarise_composer`, `_yarn`, `_npm`, `_migrate`, `_cargo`, `_vite`, `_supervisor` | inside a project's `summarise_<id>` | read a log on stdin, print one short line (`nothing to install`, `2 ran`, `client + SSR, 4566 modules`, `12 restarted`), `done` when they do not recognise it |
+| `ui_finish` | last | success: summary, `Shipped`, warnings and log path, Links, trailer, title, then the bell (and `exit 1` after it if a step was marked with `ui_step_failed`). Failure and Ctrl-C do not call it: the lib-owned exit trap prints the failure view, **without** links, then the bell |
+| `ui_summarise_composer`, `_yarn`, `_npm`, `_migrate`, `_cargo`, `_vite`, `_supervisor` | inside a project's `summarise_<id>` | read a log on stdin, print one short line (`nothing to install`, `2 ran`, `client + SSR, 4566 modules`, `12 restarted`), `done` when they do not recognise it. `_supervisor` counts programs `supervisorctl restart` reports as `started` and programs `supervisorctl update` reports as `added process group` or `updated process group` (so an update-only run says `3 restarted`, not `nothing restarted`) |
 
 ### Functions a project defines (all optional)
 
@@ -207,6 +219,20 @@ ui_finish
 
 `ui_init 1` while stdout is not a terminal also works (frames to a file); use `ui_want_live`.
 
+### A function under `capture` and `set -e`
+
+`capture` can run a shell function, but **a function with several commands behaves differently in live and plain
+mode**. Live mode runs it in a background subshell, where `set -e` is on: the first failing command stops it. Plain
+mode runs it in a pipeline (`... | tee`) inside `|| rc=$?`, a context where bash ignores `set -e` for the whole
+function (setting it again inside, or wrapping the body in a `( set -e; ... )` subshell, does not help): it carries
+on past the failure and only the last command's status counts. A deploy that passes live can then hide a failure in
+plain mode (or the reverse).
+
+**Recommended: chain with `|| return`** (`cmd1 || return; cmd2 || return; cmd3`), which stops at the same place in
+every mode and returns the failing command's status. The alternative is to put the commands in a script file and
+`capture ./that-script.sh`, whose own `set -e` is a normal one. `tests/run.sh` (`test_capture_chain`) pins both
+behaviours.
+
 ## Vendoring and the drift check
 
 ```
@@ -217,7 +243,7 @@ deploy-ui/bin/vendor --check <checkout> [<checkout>...]  # exit 1 on a hand edit
 The copy starts with three header lines and then the core, byte for byte:
 
 ```
-# Vendored from terje-web-tools/deploy-ui 1.0.0. Do not edit this copy: change deploy-ui and run deploy-ui/bin/vendor <checkout>.
+# Vendored from terje-web-tools/deploy-ui 1.1.0. Do not edit this copy: change deploy-ui and run deploy-ui/bin/vendor <checkout>.
 # deploy-ui-sha256: <64 hex digits>
 # ---
 # shellcheck shell=bash
