@@ -20,6 +20,11 @@
 # match its hash (a hand edit). A copy that is intact but older than this
 # repo's core is reported as outdated and does not fail the check.
 #
+# The deploy leaves its log in <project-dir>/deploy.log (UI_ROOT_LOG), so vendoring
+# also makes sure git ignores it: if `git check-ignore deploy.log` says it does not,
+# `/deploy.log` is appended to the project's .gitignore (once). --check notes a
+# project where it is not ignored, without failing.
+#
 # bash 3.2 and BSD tools (macOS), and GNU (Linux): `shasum -a 256` or `sha256sum`.
 
 set -euo pipefail
@@ -72,6 +77,33 @@ do_vendor() {
 	} >"$target.tmp"
 	mv -f "$target.tmp" "$target"
 	echo "vendored deploy-ui $version into $target"
+	ensure_ignored "$project"
+}
+
+# is_ignored PROJECT - git ignores PROJECT/deploy.log (the deploy's root log).
+is_ignored() {
+	git -C "$1" check-ignore -q deploy.log >/dev/null 2>&1
+}
+
+# ensure_ignored PROJECT - the deploy writes deploy.log (UI_ROOT_LOG) in the
+# checkout root, so make sure git ignores it: append /deploy.log to .gitignore
+# unless git already ignores it or the line is there already.
+ensure_ignored() {
+	local gi=$1/.gitignore
+	if is_ignored "$1"; then
+		return 0
+	fi
+	if [ -f "$gi" ] && grep -qx '/deploy.log' "$gi"; then
+		return 0
+	fi
+	if [ -s "$gi" ] && [ -n "$(tail -c 1 "$gi")" ]; then
+		echo >>"$gi"
+	fi
+	{
+		echo '# deploy-ui: the log of the last deploy run (UI_ROOT_LOG)'
+		echo '/deploy.log'
+	} >>"$gi"
+	echo "added /deploy.log to $gi"
 }
 
 # check_one PROJECT - prints one line; returns 1 for a problem.
@@ -98,6 +130,9 @@ check_one() {
 		echo "ok        $file: current (deploy-ui $current)"
 	else
 		echo "ok        $file: outdated (vendored ${vendored:-?}, current $current): run deploy-ui/bin/vendor $project"
+	fi
+	if ! is_ignored "$project"; then
+		echo "note      $project: deploy.log is not gitignored (the deploy writes it): run deploy-ui/bin/vendor $project"
 	fi
 	return 0
 }

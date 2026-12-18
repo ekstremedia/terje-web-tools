@@ -66,6 +66,14 @@ counter)
 	ui_begin c "Gamma"
 	capture sleep 0.3
 	;;
+kill9)
+	ui_begin a "Alpha"
+	capture sleep 0.3
+	ui_begin b "Beta"
+	capture sleep 0.3
+	ui_begin c "Gamma"
+	kill -KILL $$
+	;;
 summary)
 	UI_LABEL="Workers restarted"
 	ui_summary_line Build abc123
@@ -125,6 +133,7 @@ naive)
 	echo ok >"$EX_OUT/after"
 	;;
 fail)
+	echo "SCRIPT-SAYS before the step"
 	ui_begin a "Alpha"
 	capture sh -c 'echo "boom on stderr" >&2; exit 4'
 	;;

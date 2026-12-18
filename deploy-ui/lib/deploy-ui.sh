@@ -49,7 +49,7 @@
 #   - BSD userland: no GNU `sed \|`, no `date +%N`/`%3N`, no `sed -i`, no
 #     `readlink -f`, no `grep -P`.
 
-UI_VERSION="1.1.0"
+UI_VERSION="1.2.0"
 
 # What a project sets (all optional except UI_NAME, which ui_init needs):
 UI_NAME=${UI_NAME:-}                # state directory and window title: nesthus, turlink, ...
@@ -395,6 +395,7 @@ ui_skip() {
 		ui_get LABEL "$id"
 		printf '\n%s%s%s %s%s (skipped: %s)%s\n' "$U_DIM" "$UI_S_SKIP" "$U_RESET" "$U_DIM" "$UI_V" "$2" "$U_RESET"
 	fi
+	ui_rl_step "$id"
 }
 
 # ui_step_failed ID WHY - ID did not work, but the run goes on (a worker restart
@@ -422,7 +423,10 @@ ui_step_failed() {
 	fi
 	ui_set STATE "$id" bad
 	ui_set DETAIL "$id" "$2"
+	ui_get LABEL "$id"
+	UI_PROBLEM_LIST+=("$UI_V: $2")
 	printf '  %sproblem:%s %s\n' "$U_BOLD" "$U_RESET" "$2" >&2
+	ui_rl_step "$id"
 }
 
 # ui_end_step - end the running step (done, or warn if it warned) and fill in its
@@ -450,6 +454,7 @@ ui_end_step() {
 	fi
 	UI_STEP=''
 	UI_STEP_LOG=''
+	ui_rl_step "$id"
 }
 
 # ui_detail ID TEXT - what the summary says about ID, when deploy.sh knows
@@ -666,6 +671,153 @@ ui_print_links() {
 # Start
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# The root log: UI_ROOT_LOG (default deploy.log, in the directory ui_init runs
+# from, so the checkout root) holds the LAST run as plain text, so that when a
+# deploy fails the log is right there. ui_init truncates it and writes a header;
+# every step that ends appends its section (so a killed run still leaves
+# everything up to its last finished step); every exit path appends the running
+# step, the script's own output, warnings, problems, the links and a RESULT line.
+# Older runs stay in the state directory. It must never break a deploy: every
+# write is guarded, and the first one that fails turns the file off (UI_RL='').
+# Nothing is written in a dry run (ui_init is not called).
+# ---------------------------------------------------------------------------
+UI_ROOT_LOG=${UI_ROOT_LOG-deploy.log}   # empty: no root log
+UI_RL=''             # absolute path while the file is being written, else ''
+UI_RL_SHOW=''        # the path as the footer names it
+UI_RL_DONE=0         # the final section is written
+UI_PROBLEM_LIST=()
+
+# ui_sanitize_log - stdin to plain text for a file: a CR progress line keeps only
+# its last state, OSC and CSI sequences and every control byte but tab and
+# newline are deleted. Portable sed (BSD has no `\r` or `\|`), bytewise.
+ui_sanitize_log() {
+	LC_ALL=C sed -e $'s/\r$//' -e $'s/.*\r//' -e $'s/\033][^\a\033]*\a//g' -e $'s/\033][^\a\033]*\033\\\\//g' \
+		-e $'s#\033\\[[0-9;?]*[ -/]*[@-~]##g' | LC_ALL=C tr -d '\000-\010\013-\037\177'
+}
+
+# ui_rl_stamp - REPLY: now, with date and zone.
+ui_rl_stamp() {
+	REPLY=$(date '+%Y-%m-%d %H:%M:%S %z' 2>/dev/null || true)
+}
+
+# ui_rl_init LIVE - create (truncate) the file and write the header.
+ui_rl_init() {
+	local path=$UI_ROOT_LOG mode=plain
+	UI_RL=''
+	if [ -z "$path" ]; then
+		return 0
+	fi
+	UI_RL_SHOW=$path
+	case "$path" in
+	/* | ./* | ../*) ;;
+	*) UI_RL_SHOW="./$path" ;;
+	esac
+	case "$path" in
+	/*) ;;
+	*) path="$(pwd)/$path" ;;
+	esac
+	if ! { (umask 077 && : >"$path"); } 2>/dev/null; then
+		return 0
+	fi
+	chmod 600 "$path" 2>/dev/null || true
+	UI_RL=$path
+	if [ "$1" = 1 ]; then
+		mode=live
+	fi
+	ui_rl_stamp
+	{
+		printf 'deploy-ui %s log of the last run (older runs: %s)\n' "$UI_VERSION" "$UI_STATE_DIR"
+		printf 'name:        %s\n' "$UI_NAME"
+		printf 'host:        %s\n' "$UI_HOST"
+		printf 'profile:     %s\n' "$UI_PROFILE"
+		printf 'started:     %s\n' "$REPLY"
+		printf 'head before: %s\n' "${UI_HEAD_BEFORE:-?}"
+		printf 'checkout:    %s\n' "$(pwd)"
+		printf 'run dir:     %s\n' "$UI_RUN_DIR"
+		printf 'mode:        %s\n\n' "$mode"
+	} >>"$UI_RL" 2>/dev/null || UI_RL=''
+	return 0
+}
+
+# ui_rl_step ID [STATE] - append a finished step's section: a heading with its
+# position, label, id, tab, state and seconds, then the reason or summary and the
+# step's log.
+ui_rl_step() {
+	local id=$1 st label tab ms detail log pos
+	if [ -z "$UI_RL" ]; then
+		return 0
+	fi
+	ui_get STATE "$id"
+	st=${2:-$UI_V}
+	ui_get LABEL "$id"
+	label=$UI_V
+	ui_get TAB "$id"
+	tab=$UI_V
+	ui_get MS "$id"
+	ms=${UI_V:-0}
+	ui_get DETAIL "$id"
+	detail=$UI_V
+	ui_get LOG "$id"
+	log=$UI_V
+	ui_step_pos "$id"
+	pos=$REPLY
+	{
+		printf -- '--- [%s] %s (%s) | %s | %s | %d.%ds\n' "$pos" "$label" "$id" "$tab" "$st" $((ms / 1000)) $(((ms % 1000) / 100))
+		if [ -n "$detail" ]; then
+			case "$st" in
+			skip) printf 'skipped: %s\n' "$detail" ;;
+			bad) printf 'problem: %s\n' "$detail" ;;
+			*) printf 'summary: %s\n' "$detail" ;;
+			esac
+		fi
+		if [ "$st" != skip ] && [ -n "$log" ] && [ -s "$log" ]; then
+			ui_sanitize_log <"$log"
+		fi
+		printf '\n'
+	} >>"$UI_RL" 2>/dev/null || UI_RL=''
+	return 0
+}
+
+# ui_rl_final RESULT RC TOTAL_MS LINKS - the end of the file: the script's own
+# output, warnings and problems, the links (LINKS=1) and the RESULT line.
+ui_rl_final() {
+	local i ended
+	if [ -z "$UI_RL" ] || [ "$UI_RL_DONE" = 1 ]; then
+		return 0
+	fi
+	UI_RL_DONE=1
+	ui_rl_stamp
+	ended=$REPLY
+	{
+		if [ -s "$UI_RUN_DIR/deploy.log" ]; then
+			printf -- '--- script output (deploy.log of this run)\n'
+			ui_sanitize_log <"$UI_RUN_DIR/deploy.log"
+			printf '\n'
+		fi
+		if [ "${#WARNINGS[@]}" -gt 0 ]; then
+			printf -- '--- warnings\n'
+			for ((i = 0; i < ${#WARNINGS[@]}; i++)); do
+				printf '%s\n' "${WARNINGS[$i]}"
+			done
+			printf '\n'
+		fi
+		if [ "${#UI_PROBLEM_LIST[@]}" -gt 0 ]; then
+			printf -- '--- problems\n'
+			for ((i = 0; i < ${#UI_PROBLEM_LIST[@]}; i++)); do
+				printf '%s\n' "${UI_PROBLEM_LIST[$i]}"
+			done
+			printf '\n'
+		fi
+		if [ "$4" = 1 ] && [ "${#UI_LINK_URLS[@]}" -gt 0 ]; then
+			ui_links_preview
+			printf '\n'
+		fi
+		printf 'RESULT: %s | exit %s | took %ss | ended %s\n' "$1" "$2" $(($3 / 1000)) "$ended"
+	} >>"$UI_RL" 2>/dev/null || UI_RL=''
+	return 0
+}
+
 # ui_init LIVE HOST PROFILE HEAD - after the profile is resolved and the
 # sudo prompt is out of the way, before the first step. LIVE is 1 or 0.
 ui_init() {
@@ -688,6 +840,7 @@ ui_init() {
 	ui_load_timings
 	ui_clock
 	UI_T0=$UI_NOW
+	ui_rl_init "$1"
 	exec 3>&1 4>&2
 	trap ui_on_exit EXIT
 	trap ui_on_signal INT TERM
@@ -1070,7 +1223,11 @@ ui_footer() {
 	# `\~/.local/...`), and it cannot parse a nested `${HOME:-/...}` with an
 	# unescaped `/` in the pattern ("bad substitution"). bash 5 does both.
 	local t='~' h="${HOME:-/nonexistent}"
-	printf '\n  %slog  %s%s\n\n' "$U_DIM" "${UI_RUN_DIR/#$h/$t}/" "$U_RESET" >&3
+	printf '\n  %slog  %s%s\n' "$U_DIM" "${UI_RUN_DIR/#$h/$t}/" "$U_RESET" >&3
+	if [ -n "$UI_RL" ]; then
+		printf '       %s%s%s\n' "$U_DIM" "$UI_RL_SHOW" "$U_RESET" >&3
+	fi
+	printf '\n' >&3
 }
 
 # ui_finish - the end of a successful run: summary, links, the project's
@@ -1085,6 +1242,13 @@ ui_finish() {
 	local total=$((UI_NOW - UI_T0)) n=${#WARNINGS[@]} head glyph colour title i
 	ui_save_timings
 	ui_clear_block
+	ui_resolve_links
+	if [ "$UI_PROBLEMS" -gt 0 ]; then
+		ui_plural "$UI_PROBLEMS" problem
+		ui_rl_final "${UI_LABEL} with ${REPLY}" 1 "$total" 1
+	else
+		ui_rl_final "${UI_LABEL}" 0 "$total" 1
+	fi
 	ui_clock_text "$total"
 	title="${UI_LABEL} ${UI_HOST} in ${REPLY}"
 	if [ "$UI_PROBLEMS" -gt 0 ]; then
@@ -1163,6 +1327,10 @@ ui_fail() {
 	if [ "$UI_ABORTED" = 1 ]; then
 		what=aborted
 	fi
+	if [ -n "$id" ]; then
+		ui_rl_step "$id" "$what"
+	fi
+	ui_rl_final "${UI_FAIL_LABEL} ${what} at ${label}" "$rc" $((UI_NOW - UI_T0)) 0
 	if [ "$UI_VIEW" = 1 ]; then
 		ui_clear_block
 		printf '\n  %s%s%s %s at %s%s%s after %s %s(exit %s)%s\n\n' "$U_RED" "$U_BOLD" "$UI_S_FAIL" \

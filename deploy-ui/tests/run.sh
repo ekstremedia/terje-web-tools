@@ -122,7 +122,7 @@ run_to() {
 	) >/dev/null 2>&1 </dev/null &
 	wd=$!
 	RC=0
-	wait "$pid" || RC=$?
+	wait "$pid" 2>/dev/null || RC=$?
 	kill "$wd" 2>/dev/null
 	wait "$wd" 2>/dev/null
 	return 0
@@ -204,7 +204,7 @@ ex_plain() {
 PTY_TESTS="test_live_success test_live_notify_on test_live_failure test_live_sigint test_ascii_fallback
 	test_live_unicode_and_colour test_plain_on_a_terminal test_skip test_suspend_resume test_wait
 	test_pause test_counter test_exit_hooks test_summary_extras test_vendor test_skip_active test_step_failed
-	test_capture_chain"
+	test_capture_chain test_root_log_success test_root_log_failure test_root_log_sigint test_root_log_unwritable"
 
 EXAMPLE=$FIX/example/deploy.sh
 FEATURES=$FIX/features.sh
@@ -402,6 +402,7 @@ test_dry_run() {
 	assert_has "$RUN/o" "http://localhost:8100"
 	assert_eq "escape bytes" 0 "$(count_byte "$RUN/o" '\033')"
 	assert_true "no state directory in a dry run" test ! -d "$RUN/state/example-deploy"
+	assert_true "no root log in a dry run" test ! -e "$RUN/work/example/deploy.log"
 	new_run example
 	ex_plain "$RUN/o" example "$FEATURES" EX_DRY=1 -- skip
 	assert_eq "exit code (steps without ui_init)" 0 "$RC"
@@ -652,6 +653,245 @@ test_capture_chain() {
 	ex_pty "$RUN/o" features "$FEATURES" -- naive
 	assert_eq "live, bare: exit code" 1 "$RC"
 	assert_true "live, bare: stops at the failing command" test ! -e "$RUN/out/naive"
+}
+
+# --- tests: the root log (UI_ROOT_LOG, deploy.log in the checkout root) ----------------
+
+# rl_clean FILE - plain text: no ESC, no BEL, no CR.
+rl_clean() {
+	assert_eq "ESC bytes in $(basename "$1")" 0 "$(count_byte "$1" '\033')"
+	assert_eq "BEL bytes in $(basename "$1")" 0 "$(count_byte "$1" '\007')"
+	assert_eq "CR bytes in $(basename "$1")" 0 "$(count_byte "$1" '\r')"
+}
+
+test_root_log_success() {
+	new_run example
+	local rl=$RUN/work/example/deploy.log
+	ex_pty "$RUN/o" example "$EXAMPLE" PROFILE=docker
+	assert_eq "exit code" 0 "$RC"
+	assert_true "the file exists" test -f "$rl"
+	assert_eq "mode 600" "-rw-------" "$(ls -l "$rl" | cut -c1-10)"
+	assert_has "$rl" "name:        example" "header: name"
+	assert_has "$rl" "host:        example.test" "header: host"
+	assert_has "$rl" "profile:     docker" "header: profile"
+	assert_has "$rl" "head before: 1111aaaa" "header: head"
+	assert_has "$rl" "started:     20" "header: start time with date"
+	assert_has "$rl" "run dir:     $RUN/state/example-deploy/example/20" "header: the run directory"
+	assert_has "$rl" "mode:        live" "header: mode"
+	local a b c d
+	a=$(offset "$rl" "[1/4] Pull (pull)")
+	b=$(offset "$rl" "[2/4] PHP deps (composer)")
+	c=$(offset "$rl" "[3/4] Build (build)")
+	d=$(offset "$rl" "[4/4] Workers (workers)")
+	assert_true "section 1 exists" test "$a" -gt 0
+	assert_true "section 2 after 1" test "$b" -gt "$a"
+	assert_true "section 3 after 2" test "$c" -gt "$b"
+	assert_true "section 4 after 3" test "$d" -gt "$c"
+	assert_has "$rl" "| Backend | done |" "heading: tab and state"
+	assert_has "$rl" "Already up to date." "tool output"
+	assert_has "$rl" "building client" "tool output"
+	assert_has "$rl" "summary: nothing to install" "the summariser's line"
+	assert_lacks "$rl" "from a tool" "a tool's OSC title is stripped"
+	assert_lacks "$rl" "title two"
+	assert_has "$rl" "Links:" "links on success"
+	assert_has "$rl" "http://localhost:8100"
+	assert_has "$rl" "RESULT: Deployed | exit 0 | took " "result line"
+	assert_eq "the result line is the last line" RESULT "$(tail -n 1 "$rl" | cut -c1-6)"
+	rl_clean "$rl"
+	# The footer names it, under the state-dir line.
+	assert_has "$RUN/o" "./deploy.log" "footer"
+	assert_true "footer is after the state-dir line" test "$(offset "$RUN/o" "./deploy.log")" -gt "$(offset "$RUN/o" "example-deploy/example/")"
+	one_bell_last "$RUN/o"
+}
+
+test_root_log_failure() {
+	new_run example
+	local rl=$RUN/work/example/deploy.log
+	ex_pty "$RUN/o" example "$EXAMPLE" PROFILE=docker EX_FAIL=3
+	assert_eq "exit code" 3 "$RC"
+	assert_has "$rl" "Already up to date." "finished steps"
+	assert_has "$rl" "[3/4] Build (build)" "the failing step's section"
+	assert_has "$rl" "| failed |" "its state"
+	assert_has "$rl" "building client" "the failing tool's output"
+	assert_has "$rl" "RESULT: Deploy failed at Building frontend assets | exit 3 | took " "result line"
+	assert_lacks "$rl" "Workers (workers)" "no section for a step that never ran"
+	assert_lacks "$rl" "Links:" "no links after a failure"
+	rl_clean "$rl"
+	assert_has "$RUN/o" "./deploy.log" "footer on failure"
+	one_bell_last "$RUN/o"
+
+	# The script's own output (what it printed itself, in live mode kept off the terminal) is in the file too.
+	new_run features
+	rl=$RUN/work/features/deploy.log
+	ex_pty "$RUN/o" features "$FEATURES" -- fail
+	assert_eq "exit code" 4 "$RC"
+	assert_has "$rl" "--- script output" "the script's own output section"
+	assert_has "$rl" "SCRIPT-SAYS before the step"
+	assert_has "$rl" "boom on stderr" "the step's output"
+	assert_has "$rl" "RESULT: Deploy failed at Alpha | exit 4"
+	rl_clean "$rl"
+}
+
+test_root_log_sigint() {
+	new_run example
+	local rl=$RUN/work/example/deploy.log
+	ex_pty "$RUN/o" example "$EXAMPLE" EX_SIGINT=1 EX_PIDFILE="$RUN/out/pid"
+	assert_eq "exit code" 130 "$RC"
+	assert_has "$rl" "[1/4] Pull (pull)" "finished steps are there"
+	assert_has "$rl" "[2/4] PHP deps (composer)"
+	assert_has "$rl" "[3/4] Build (build)" "the running step is appended"
+	assert_has "$rl" "| aborted |" "its state"
+	assert_has "$rl" "building client" "its output so far"
+	assert_has "$rl" "RESULT: Deploy aborted at Building frontend assets | exit 130 | took " "result line"
+	rl_clean "$rl"
+	assert_has "$RUN/o" "./deploy.log" "footer on Ctrl-C"
+	one_bell_last "$RUN/o"
+}
+
+test_root_log_plain() {
+	new_run example
+	local rl=$RUN/work/example/deploy.log
+	ex_plain "$RUN/o" example "$EXAMPLE" PROFILE=docker EX_PULL=stub-composer
+	assert_eq "exit code" 0 "$RC"
+	assert_has "$rl" "mode:        plain"
+	assert_has "$rl" "[3/4] Build (build)"
+	assert_has "$rl" "building client"
+	assert_has "$rl" "RESULT: Deployed | exit 0"
+	assert_has "$rl" "http://localhost:8025/mailpit/"
+	assert_eq "mode 600" "-rw-------" "$(ls -l "$rl" | cut -c1-10)"
+	rl_clean "$rl"
+	assert_has "$RUN/o" "./deploy.log" "footer in plain mode"
+
+	new_run example
+	rl=$RUN/work/example/deploy.log
+	ex_plain "$RUN/o" example "$EXAMPLE" EX_FAIL=5 EX_PULL=stub-composer
+	assert_eq "plain failure: exit code" 5 "$RC"
+	assert_has "$rl" "RESULT: Deploy failed at Building frontend assets | exit 5"
+	assert_has "$RUN/o" "./deploy.log" "footer on a plain failure"
+}
+
+test_root_log_replaced() {
+	new_run example
+	local rl=$RUN/work/example/deploy.log
+	ex_plain "$RUN/o" example "$EXAMPLE" EX_FAIL=3 EX_PULL=stub-composer
+	assert_has "$rl" "failed at" "run one failed"
+	chmod 644 "$rl"
+	ex_plain "$RUN/o" example "$EXAMPLE" PROFILE=host-prod EX_PULL=stub-composer
+	assert_eq "run two: exit code" 0 "$RC"
+	assert_lacks "$rl" "failed at" "nothing is left over from run one"
+	assert_lacks "$rl" "profile:     host-dev" "the first header is gone"
+	assert_has "$rl" "profile:     host-prod"
+	assert_eq "one header" 1 "$(grep -c '^deploy-ui .* log of the last run' "$rl")"
+	assert_eq "an existing wider mode is tightened to 600" "-rw-------" "$(ls -l "$rl" | cut -c1-10)"
+}
+
+test_root_log_killed() {
+	new_run features
+	local rl=$RUN/work/features/deploy.log
+	ex_plain "$RUN/o" features "$FEATURES" EX_LIVE=0 -- kill9
+	assert_true "SIGKILL: a non-zero exit" test "$RC" -ne 0
+	assert_has "$rl" "[1/3] Alpha (a)" "steps finished before the kill are in the file"
+	assert_has "$rl" "[2/3] Beta (b)"
+	assert_lacks "$rl" "Gamma (c)" "the step that was running is not (it never ended)"
+	assert_lacks "$rl" "RESULT:" "no result line"
+}
+
+test_root_log_off() {
+	new_run example
+	ex_plain "$RUN/o" example "$EXAMPLE" UI_ROOT_LOG= EX_PULL=stub-composer
+	assert_eq "exit code" 0 "$RC"
+	assert_true "UI_ROOT_LOG= writes nothing" test ! -e "$RUN/work/example/deploy.log"
+	assert_lacks "$RUN/o" "deploy.log" "no footer line"
+	new_run example
+	ex_plain "$RUN/o" example "$EXAMPLE" UI_ROOT_LOG=logs-last.txt EX_PULL=stub-composer
+	assert_true "a custom name" test -f "$RUN/work/example/logs-last.txt"
+	assert_true "the default name is not used then" test ! -e "$RUN/work/example/deploy.log"
+	assert_has "$RUN/o" "./logs-last.txt" "the footer names the custom path"
+	new_run example
+	ex_plain "$RUN/o" example "$EXAMPLE" UI_ROOT_LOG="$RUN/abs.log" EX_PULL=stub-composer
+	assert_true "an absolute path" test -f "$RUN/abs.log"
+	assert_has "$RUN/o" "$RUN/abs.log" "the footer names the absolute path"
+}
+
+test_root_log_unwritable() {
+	# A directory named deploy.log, and a missing parent directory: no file, no error, same exit
+	# code, the bell still last. (A read-only checkout cannot be tested as root, in the container.)
+	new_run example
+	mkdir "$RUN/work/example/deploy.log"
+	ex_pty "$RUN/o" example "$EXAMPLE" PROFILE=docker
+	assert_eq "exit code (a directory in the way)" 0 "$RC"
+	assert_true "the directory is left alone" test -d "$RUN/work/example/deploy.log"
+	assert_has "$RUN/o" "Deployed example.test"
+	assert_lacks "$RUN/o" "Is a directory"
+	assert_lacks "$RUN/o" "./deploy.log" "no footer line when nothing was written"
+	one_bell_last "$RUN/o"
+	new_run example
+	ex_pty "$RUN/o" example "$EXAMPLE" PROFILE=docker UI_ROOT_LOG="$RUN/no/such/dir/deploy.log"
+	assert_eq "exit code (missing directory)" 0 "$RC"
+	assert_has "$RUN/o" "Deployed example.test"
+	assert_lacks "$RUN/o" "No such file"
+	assert_lacks "$RUN/o" "no/such/dir"
+	one_bell_last "$RUN/o"
+	if [ "$(id -u)" != 0 ]; then
+		new_run example
+		chmod 555 "$RUN/work/example"
+		ex_pty "$RUN/o" example "$EXAMPLE" PROFILE=docker
+		chmod 755 "$RUN/work/example"
+		assert_eq "exit code (read-only checkout)" 0 "$RC"
+		assert_has "$RUN/o" "Deployed example.test"
+		assert_lacks "$RUN/o" "Permission denied"
+		assert_lacks "$RUN/o" "./deploy.log"
+		one_bell_last "$RUN/o"
+	fi
+	new_run example
+	mkdir "$RUN/work/example/deploy.log"
+	ex_plain "$RUN/o" example "$EXAMPLE" EX_FAIL=4 EX_PULL=stub-composer
+	assert_eq "failing run, directory in the way: the step's exit code" 4 "$RC"
+	assert_lacks "$RUN/o" "Is a directory"
+}
+
+test_sanitize_log() {
+	assert_eq "CR progress, escapes, bell" $'final\nxred end\nplain\ttab' "$(printf 'a\rb\rfinal\nx\a\033[31mred\033[0m\033]2;t\a end\r\nplain\ttab\n' | in_lib ui_sanitize_log)"
+	assert_eq "OSC ended by ST" "ab" "$(printf 'a\033]0;title\033\\b\n' | in_lib ui_sanitize_log)"
+}
+
+test_vendor_gitignore() {
+	new_run vendor
+	local proj=$RUN/proj
+	mkdir -p "$proj"
+	git init -q "$proj"
+	printf 'vendor/\nnode_modules' >"$proj/.gitignore"
+	"$VENDOR" --check "$proj" >"$RUN/c.out" 2>&1
+	"$VENDOR" "$proj" >"$RUN/v.out" 2>&1
+	assert_has "$RUN/v.out" "added /deploy.log"
+	assert_eq "the line is added once, on its own line" 1 "$(grep -cx '/deploy.log' "$proj/.gitignore")"
+	assert_has "$proj/.gitignore" "# deploy-ui:" "with a comment"
+	assert_has "$proj/.gitignore" "node_modules" "the old content stays"
+	assert_eq "git now ignores it" 0 "$(git -C "$proj" check-ignore -q deploy.log; echo $?)"
+	"$VENDOR" "$proj" >"$RUN/v.out" 2>&1
+	assert_lacks "$RUN/v.out" "added /deploy.log" "idempotent"
+	assert_eq "still once" 1 "$(grep -cx '/deploy.log' "$proj/.gitignore")"
+	"$VENDOR" --check "$proj" >"$RUN/c.out" 2>&1
+	assert_eq "no note once ignored" 0 "$(grep -c 'not gitignored' "$RUN/c.out")"
+
+	# A project that already ignores it by another pattern is left alone.
+	local proj2=$RUN/proj2
+	mkdir -p "$proj2"
+	git init -q "$proj2"
+	printf '*.log\n' >"$proj2/.gitignore"
+	"$VENDOR" "$proj2" >"$RUN/v.out" 2>&1
+	assert_lacks "$RUN/v.out" "added /deploy.log"
+	assert_eq ".gitignore untouched" "*.log" "$(cat "$proj2/.gitignore")"
+
+	# --check notes a project where it is not ignored, and does not fail.
+	local proj3=$RUN/proj3
+	mkdir -p "$proj3/bin/lib"
+	git init -q "$proj3"
+	"$VENDOR" "$proj3" >/dev/null 2>&1
+	: >"$proj3/.gitignore"
+	"$VENDOR" --check "$proj3" >"$RUN/c.out" 2>&1
+	assert_eq "the check still passes" 0 "$?"
+	assert_has "$RUN/c.out" "deploy.log is not gitignored" "the note"
 }
 
 test_links_bare() {
