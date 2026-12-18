@@ -49,7 +49,7 @@
 #   - BSD userland: no GNU `sed \|`, no `date +%N`/`%3N`, no `sed -i`, no
 #     `readlink -f`, no `grep -P`.
 
-UI_VERSION="1.2.0"
+UI_VERSION="1.3.0"
 
 # What a project sets (all optional except UI_NAME, which ui_init needs):
 UI_NAME=${UI_NAME:-}                # state directory and window title: nesthus, turlink, ...
@@ -137,12 +137,12 @@ ui_theme() {
 	fi
 	if [ "$utf8" = 1 ]; then
 		UI_S_OK='✓' UI_S_WARN='⚠' UI_S_FAIL='✗' UI_S_SKIP='↷' UI_S_ACTIVE='◉' UI_S_PENDING='○'
-		UI_S_BULLET='●' UI_S_STEP='▸' UI_S_ARROW='→' UI_S_SEP='·' UI_S_ELL='…'
+		UI_S_BULLET='●' UI_S_STEP='▸' UI_S_ARROW='→' UI_S_SEP='·' UI_S_ELL='…' UI_S_MORE='…'
 		UI_S_BAR_ON='━' UI_S_BAR_OFF='━' UI_S_RULE='──'
 		UI_SPINNER=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
 	else
 		UI_S_OK='v' UI_S_WARN='!' UI_S_FAIL='x' UI_S_SKIP='-' UI_S_ACTIVE='@' UI_S_PENDING='.'
-		UI_S_BULLET='*' UI_S_STEP='>' UI_S_ARROW='->' UI_S_SEP='|' UI_S_ELL='~'
+		UI_S_BULLET='*' UI_S_STEP='>' UI_S_ARROW='->' UI_S_SEP='|' UI_S_ELL='~' UI_S_MORE='...'
 		UI_S_BAR_ON='=' UI_S_BAR_OFF='-' UI_S_RULE='--'
 		UI_SPINNER=('|' '/' '-' '\')
 	fi
@@ -813,6 +813,17 @@ ui_rl_final() {
 			ui_links_preview
 			printf '\n'
 		fi
+		if [ -n "$UI_ERR_TEXT" ]; then
+			ui_error_cap
+			if [ "$REPLY" -gt 0 ]; then
+				printf 'errors: (lines of %s that look like errors)\n' "${UI_ERR_FILE##*/}"
+				printf '%s\n' "$UI_ERR_TEXT" | head -n "$REPLY" | sed 's/^/  /'
+				if [ "$UI_ERR_N" -gt "$REPLY" ]; then
+					printf '  ... and %d more in the log\n' $((UI_ERR_N - REPLY))
+				fi
+				printf '\n'
+			fi
+		fi
 		printf 'RESULT: %s | exit %s | took %ss | ended %s\n' "$1" "$2" $(($3 / 1000)) "$ended"
 	} >>"$UI_RL" 2>/dev/null || UI_RL=''
 	return 0
@@ -1308,6 +1319,120 @@ ui_finish() {
 	fi
 }
 
+# ---------------------------------------------------------------------------
+# The error lines of a failure. The failure view shows the last 25 lines of the
+# failing step's log, and a tool that prints its error early (docker build,
+# npm ci) has long scrolled the line that names the cause out of them. So the
+# view also picks the lines of the step's log that look like errors: those
+# matching UI_ERROR_PATTERN (an ERE for `grep -iE`; a project may extend or
+# replace it, and an invalid one just means no block), the first ones in log
+# order, consecutive duplicates collapsed, at most UI_ERROR_LINES of them. If
+# the step's log has none, the script's own output (the run dir's deploy.log,
+# where a deploy.sh `die` message lands) is searched the same way.
+# ---------------------------------------------------------------------------
+UI_ERROR_PATTERN_DEFAULT="^E: |error|fatal|failed|failure|exception|cannot |can't |could not|couldn't|unable to|denied|not found|no such|timed out|timeout|refused|unreachable|invalid|ERR!|traceback|panic"
+UI_ERROR_PATTERN=${UI_ERROR_PATTERN-$UI_ERROR_PATTERN_DEFAULT}
+UI_ERROR_LINES=${UI_ERROR_LINES-8}
+UI_ERR_TEXT=''   # the matching lines of the failing step (or script output), one per line
+UI_ERR_FILE=''   # the file they came from, or ''
+UI_ERR_N=0       # how many lines UI_ERR_TEXT holds
+
+# ui_errors_from FILE - the error-looking lines of FILE, sanitised like the tail,
+# in log order, consecutive duplicates collapsed. The core's own `command failed
+# (exit N): ...` line is left out (the title says it already). Prints nothing for
+# no match or an invalid pattern.
+ui_errors_from() {
+	ui_sanitize <"$1" | LC_ALL=C grep -aiE -e "$UI_ERROR_PATTERN" 2>/dev/null |
+		LC_ALL=C grep -av -e '^command failed (exit ' | awk '$0 != p { print } { p = $0 }'
+}
+
+# ui_errors_collect STEP_LOG - fill UI_ERR_TEXT, UI_ERR_FILE and UI_ERR_N.
+ui_errors_collect() {
+	local f t
+	UI_ERR_TEXT='' UI_ERR_FILE='' UI_ERR_N=0
+	if [ -z "$UI_ERROR_PATTERN" ]; then
+		return 0
+	fi
+	for f in "$1" "$UI_RUN_DIR/deploy.log"; do
+		if [ -n "$f" ] && [ -s "$f" ]; then
+			t=$(ui_errors_from "$f" 2>/dev/null || true)
+			if [ -n "$t" ]; then
+				UI_ERR_TEXT=$t
+				UI_ERR_FILE=$f
+				UI_ERR_N=$(printf '%s\n' "$t" | wc -l | tr -d ' ')
+				return 0
+			fi
+		fi
+	done
+	return 0
+}
+
+# ui_error_cap - REPLY: UI_ERROR_LINES as a number (8 when it is not one).
+ui_error_cap() {
+	case "${UI_ERROR_LINES:-8}" in
+	*[!0-9]*) REPLY=8 ;;
+	*) REPLY=${UI_ERROR_LINES:-8} ;;
+	esac
+}
+
+# ui_errors_screen TAILFILE - print the "the error" block on fd 3: the matched
+# lines that are not in the tail shown below (TAILFILE holds that tail, empty
+# when no tail is shown), red, whole lines, the first UI_ERROR_LINES of them and
+# a dim count of the rest. Prints nothing when every match is in the tail (the
+# tail then shows them red) or there is nothing to show.
+ui_errors_screen() {
+	local outside n_out cap shown l src
+	if [ -z "$UI_ERR_TEXT" ]; then
+		return 0
+	fi
+	ui_error_cap
+	cap=$REPLY
+	if [ "$cap" = 0 ]; then
+		return 0
+	fi
+	outside=$(printf '%s\n' "$UI_ERR_TEXT" | awk 'FILENAME == ARGV[1] { t[$0] = 1; next } !($0 in t)' "$1" - 2>/dev/null || true)
+	if [ -z "$outside" ]; then
+		return 0
+	fi
+	n_out=$(printf '%s\n' "$outside" | wc -l | tr -d ' ')
+	shown=$(printf '%s\n' "$outside" | head -n "$cap")
+	if [ "$UI_VIEW" = 1 ]; then
+		# Autowrap was turned off for the redrawn block: turn it on, so a long
+		# line is shown whole instead of clipped at the edge.
+		printf '\033[?7h' >&3
+	fi
+	src=''
+	if [ "$UI_ERR_FILE" = "$UI_RUN_DIR/deploy.log" ]; then
+		src=' (script output)'
+	fi
+	printf '\n  %s%s the error%s %s%s\n' "$U_DIM" "$UI_S_RULE" "$src" "$UI_S_RULE" "$U_RESET" >&3
+	while IFS= read -r l; do
+		printf '    %s%s%s\n' "$U_RED" "$l" "$U_RESET" >&3
+	done <<<"$shown"
+	if [ "$n_out" -gt "$cap" ]; then
+		printf '    %s%s and %d more in the log%s\n' "$U_DIM" "$UI_S_MORE" $((n_out - cap)) "$U_RESET" >&3
+	fi
+}
+
+# ui_errors_tail FILE - the last 25 lines of FILE as the tail view prints them
+# (sanitised, indented, cut to the terminal width), lines that are in UI_ERR_TEXT
+# red when colour is on.
+ui_errors_tail() {
+	local l line
+	if [ "$UI_VIEW" = 1 ]; then
+		printf '\033[?7h' >&3
+	fi
+	while IFS= read -r l; do
+		line="    $l"
+		if [ -n "$l" ] && LC_ALL=C grep -aqxF -e "$l" <<<"$UI_ERR_TEXT"; then
+			# An error line is shown whole (autowrap is on), the others are cut.
+			printf '%s%s%s\n' "$U_RED" "$line" "$U_RESET" >&3
+		else
+			printf '%s\n' "${line:0:$UI_COLS}" >&3
+		fi
+	done < <(tail -n 25 "$1" | ui_sanitize)
+}
+
 # ui_fail RC - the end of a run that did not finish. No links: they would
 # point at something that did not come up.
 ui_fail() {
@@ -1330,24 +1455,41 @@ ui_fail() {
 	if [ -n "$id" ]; then
 		ui_rl_step "$id" "$what"
 	fi
+	ui_errors_collect "$step_log" || true
 	ui_rl_final "${UI_FAIL_LABEL} ${what} at ${label}" "$rc" $((UI_NOW - UI_T0)) 0
+	# The tail the view shows of the file the error lines came from, so the block
+	# does not repeat a line that is in it (plain mode shows no tail).
+	local tf=/dev/null
+	if [ -n "$UI_ERR_FILE" ] && [ "$UI_VIEW" = 1 ]; then
+		tf="$UI_RUN_DIR/.err-tail"
+		if ! { tail -n 25 "$UI_ERR_FILE" | ui_sanitize >"$tf"; } 2>/dev/null; then
+			tf=/dev/null
+		fi
+	fi
 	if [ "$UI_VIEW" = 1 ]; then
 		ui_clear_block
 		printf '\n  %s%s%s %s at %s%s%s after %s %s(exit %s)%s\n\n' "$U_RED" "$U_BOLD" "$UI_S_FAIL" \
 			"${UI_FAIL_LABEL} ${what}${U_RESET}" "$U_BOLD" "$label" "$U_RESET" "$took" "$U_DIM" "$rc" "$U_RESET" >&3
 		ui_tabs_line
 		printf '%s\n' "$REPLY" >&3
+		ui_errors_screen "$tf" || true
 		for f in "$step_log" "$UI_RUN_DIR/deploy.log"; do
 			if [ -n "$f" ] && [ -s "$f" ]; then
 				printf '\n  %s%s %s %s%s\n' "$U_DIM" "$UI_S_RULE" "$(basename "$f")" "$UI_S_RULE" "$U_RESET" >&3
-				tail -n 25 "$f" | ui_sanitize | sed 's/^/    /' | cut -c1-"$UI_COLS" >&3
+				if [ "$f" = "$UI_ERR_FILE" ]; then
+					ui_errors_tail "$f" || true
+				else
+					tail -n 25 "$f" | ui_sanitize | sed 's/^/    /' | cut -c1-"$UI_COLS" >&3
+				fi
 			fi
 		done
 		ui_osc '9;4;2;100'
 	else
 		printf '\n  %s%s%s %s at %s after %s %s(exit %s)%s\n' "$U_RED" "$U_BOLD" "$UI_S_FAIL" \
 			"${UI_FAIL_LABEL} ${what}${U_RESET}" "$label" "$took" "$U_DIM" "$rc" "$U_RESET" >&3
+		ui_errors_screen "$tf" || true
 	fi
+	rm -f "$UI_RUN_DIR/.err-tail" 2>/dev/null || true
 	ui_footer
 	ui_osc "2;${UI_S_FAIL} ${UI_NAME}: ${UI_FAIL_LABEL} ${what} ${UI_S_SEP} ${UI_HOST}"
 	if [ "${UI_NOTIFY:-0}" = 1 ]; then

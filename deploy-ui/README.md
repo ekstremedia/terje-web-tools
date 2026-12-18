@@ -49,9 +49,42 @@ When it ends (the block is replaced by this, then the links, then the bell):
     Health    https://nesthus.no/up  returns 200
 ```
 
-A step that fails stops the run with `✗ Deploy failed at <step> after <time> (exit <n>)`, the tabs, the last 25 lines
-of the step's log and of `deploy.log`, and no Links block. Ctrl-C ends with `Deploy aborted`, exit status 130, and the
-step's processes killed.
+A step that fails stops the run with `✗ Deploy failed at <step> after <time> (exit <n>)`, the tabs, the error lines
+(below), the last 25 lines of the step's log and of `deploy.log`, and no Links block. Ctrl-C ends with `Deploy aborted`,
+exit status 130, and the step's processes killed.
+
+### The failure view: the line that names the error
+
+A tool that prints its cause early (a `docker build` whose `apt-get` timed out, an `npm ci`) goes on to print many
+more lines, so the cause is far above the last 25. The failure view therefore also picks the lines of the failing
+step's log that look like errors and shows them first, under a heading in the same style as the log tails:
+
+```
+  ✗ Deploy failed at Build image after 2:14 (exit 100)
+
+  ✗ Code   ○ Backend   ○ Frontend
+
+  ── the error ──
+    E: Could not connect to deb.debian.org:80 - connect (110: Connection timed out)
+
+  ── up.log ──
+    ... the last 25 lines ...
+```
+
+- The lines are those that match `UI_ERROR_PATTERN` (case-insensitive, `grep -E`), in log order, the first ones first,
+  consecutive duplicates collapsed, at most `UI_ERROR_LINES` (8); more than that ends with a dim `… and N more in the
+  log`. They are printed in red (when colour is on) and **whole**: not cut to the terminal width, the terminal wraps them.
+  The core's own `command failed (exit N): ...` line is never one of them (the title says it already).
+- A line is never printed twice. A match that is among the last 25 lines shown below is not repeated in the block: it is
+  printed red inside the tail, and when every match is in the tail there is no `the error` block. With no match at
+  all the view is as it was.
+- If the step's log has no match, the script's own output (the run dir's `deploy.log`, where a `die` message lands) is
+  searched the same way, and the heading says `the error (script output)`.
+- Plain mode (no tty, nothing redrawn) shows no tails, since the tool's output has already streamed past; it prints the
+  same `the error` block right after the failure title, so the cause is repeated where the eye ends up.
+- The root `deploy.log` gets the same lines as an `errors:` block above its `RESULT:` line.
+- Nothing here can break the failure path: an invalid `UI_ERROR_PATTERN` just means no block. Exit code, the one bell
+  last and the missing Links are the same as before.
 
 Without UTF-8 in the locale, or with `NO_COLOR` set, or `UI_ASCII=1`, the glyphs fall back to ASCII (`v ! x - @ .`,
 a `=` bar, a `|/-\` spinner). Colour needs a terminal on stdout, no `NO_COLOR`, and a `TERM` that is not `dumb`.
@@ -96,6 +129,8 @@ Source order in a project's `deploy.sh`: the core, then the project file, then t
 | `UI_TRAILER` | none | name of a function whose stdout is printed after the Links block, before the bell (a health table) |
 | `UI_HEAD_AFTER`, `UI_COMMITS` | none, `0` | the commit after the pull and how many are new; set by `deploy.sh` after `git pull`, drawn in the header and as `Shipped` |
 | `UI_ROOT_LOG` | `deploy.log` | where the last run's plain-text log goes, relative to the directory `ui_init` runs from (see [The root log](#the-root-log-deploylog-in-the-checkout)); empty turns it off |
+| `UI_ERROR_PATTERN` | `^E: \|error\|fatal\|failed\|failure\|exception\|cannot \|can't \|could not\|couldn't\|unable to\|denied\|not found\|no such\|timed out\|timeout\|refused\|unreachable\|invalid\|ERR!\|traceback\|panic` | the ERE (`grep -iE`) that picks the error lines of a failure (see [the failure view](#the-failure-view-the-line-that-names-the-error)). Extend it (`UI_ERROR_PATTERN="$UI_ERROR_PATTERN_DEFAULT|my word"`) or replace it; empty turns the block off; an invalid one is ignored |
+| `UI_ERROR_LINES` | `8` | the most lines the block shows |
 | `UI_SHOW_COMMITS` | `1` | `0` for a deploy that never pulls: no `<sha>, no new commits` line in the summary, and no `?` in the header when `HEAD_BEFORE` is empty. New commits (`UI_HEAD_AFTER` set) are still shown |
 
 ### Functions a project calls
@@ -161,7 +196,7 @@ directories down in the state dir. Nothing is written in a dry run (no `ui_init`
   mode), the warnings and problems, on success the links as plain text, and a last line
   `RESULT: Deployed | exit 0 | took 41s | ended 2026-12-18 10:15:03 +0100`, or `Deployed with 1 problem | exit 1`,
   `Deploy failed at <step> | exit 3`, `Deploy aborted at <step> | exit 130` (`UI_LABEL` and `UI_FAIL_LABEL` supply the
-  words).
+  words). On a failure an `errors:` block with the error lines of the failure view comes right above it.
 - **Plain text only:** escape sequences (CSI, OSC) and control bytes (BEL) are stripped from tool output on the way in,
   and a CR progress line keeps only its last state. Works in live and in plain mode.
 - **It never breaks a deploy.** If the file cannot be created or written (a read-only checkout, a full disk, a directory

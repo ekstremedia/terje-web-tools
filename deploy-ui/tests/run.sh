@@ -204,6 +204,8 @@ ex_plain() {
 PTY_TESTS="test_live_success test_live_notify_on test_live_failure test_live_sigint test_ascii_fallback
 	test_live_unicode_and_colour test_plain_on_a_terminal test_skip test_suspend_resume test_wait
 	test_pause test_counter test_exit_hooks test_summary_extras test_vendor test_skip_active test_step_failed
+	test_failure_errors_far test_failure_errors_near test_failure_errors_many test_failure_errors_none
+	test_failure_errors_script test_failure_errors_pattern
 	test_capture_chain test_root_log_success test_root_log_failure test_root_log_sigint test_root_log_unwritable"
 
 EXAMPLE=$FIX/example/deploy.sh
@@ -653,6 +655,168 @@ test_capture_chain() {
 	ex_pty "$RUN/o" features "$FEATURES" -- naive
 	assert_eq "live, bare: exit code" 1 "$RC"
 	assert_true "live, bare: stops at the failing command" test ! -e "$RUN/out/naive"
+}
+
+# --- tests: the error lines in the failure view ---------------------------------------------
+
+# fail_part FILE - from the failure title to the end, in FILE.fail (what the view shows after a failure).
+fail_part() {
+	LC_ALL=C sed -n '/Deploy failed/,$p' "$1" >"$1.fail"
+}
+
+# occurrences FILE NEEDLE
+occurrences() {
+	LC_ALL=C grep -aoF -- "$2" "$1" | wc -l | tr -d ' '
+}
+
+CAUSE="E: Could not connect to deb.debian.org:80 - connect (110: Connection timed out)"
+
+test_failure_errors_far() {
+	new_run features
+	local rl=$RUN/work/features/deploy.log
+	ex_pty "$RUN/o" features "$FEATURES" -- err apt
+	assert_eq "exit code" 1 "$RC"
+	fail_part "$RUN/o"
+	assert_has "$RUN/o.fail" "Deploy failed"
+	assert_has "$RUN/o.fail" "the error" "the heading"
+	assert_eq "the cause is on screen once" 1 "$(occurrences "$RUN/o.fail" "$CAUSE")"
+	assert_has "$RUN/o.fail" $'\033[31m'"$CAUSE" "in red, whole line"
+	assert_has "$RUN/o.fail" "noise line 60" "the tail is still there"
+	assert_true "the error block is before the tail" test "$(offset "$RUN/o.fail" "the error")" -lt "$(offset "$RUN/o.fail" "noise line 60")"
+	assert_true "the block is after the tabs" test "$(offset "$RUN/o.fail" "the error")" -gt "$(offset "$RUN/o.fail" "Backend")"
+	assert_lacks "$RUN/o.fail" "more in the log" "no count when everything fits"
+	assert_lacks "$RUN/o.fail" Links
+	one_bell_last "$RUN/o"
+	# The root log has the same lines as an errors: block right above the result line.
+	assert_has "$rl" "errors: (lines of a.log that look like errors)"
+	assert_eq "the cause in the errors block" 1 "$(grep -c "^  $CAUSE" "$rl")"
+	assert_true "errors: above RESULT:" test "$(offset "$rl" "errors:")" -lt "$(offset "$rl" "RESULT:")"
+	assert_eq "RESULT is the last line" RESULT "$(tail -n 1 "$rl" | cut -c1-6)"
+	rl_clean "$rl"
+
+	# Plain mode: the same block after the title (the stream before it had the line already).
+	new_run features
+	ex_plain "$RUN/o" features "$FEATURES" EX_LIVE=0 -- err apt
+	assert_eq "plain: exit code" 1 "$RC"
+	fail_part "$RUN/o"
+	assert_has "$RUN/o.fail" "the error"
+	assert_eq "plain: the cause once after the title" 1 "$(occurrences "$RUN/o.fail" "$CAUSE")"
+	assert_eq "plain: no escape bytes" 0 "$(count_byte "$RUN/o" '\033')"
+}
+
+test_failure_errors_near() {
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" -- err near
+	assert_eq "exit code" 1 "$RC"
+	fail_part "$RUN/o"
+	assert_lacks "$RUN/o.fail" "the error" "no block when the cause is in the tail"
+	assert_eq "the cause once" 1 "$(occurrences "$RUN/o.fail" "$CAUSE")"
+	assert_has "$RUN/o.fail" $'\033[31m    '"$CAUSE" "it is red inside the tail"
+	one_bell_last "$RUN/o"
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" NO_COLOR=1 -- err near
+	fail_part "$RUN/o"
+	assert_lacks "$RUN/o.fail" "the error" "NO_COLOR: no block either"
+	assert_eq "NO_COLOR: the cause once" 1 "$(occurrences "$RUN/o.fail" "$CAUSE")"
+	assert_eq "NO_COLOR: no colour" 0 "$(LC_ALL=C grep -ac $'\033\\[[0-9;]*m' "$RUN/o.fail" || true)"
+}
+
+test_failure_errors_many() {
+	new_run features
+	local rl=$RUN/work/features/deploy.log
+	ex_pty "$RUN/o" features "$FEATURES" -- err many
+	assert_eq "exit code" 1 "$RC"
+	fail_part "$RUN/o"
+	assert_has "$RUN/o.fail" "the error"
+	assert_eq "8 error lines shown" 8 "$(occurrences "$RUN/o.fail" "error: item ")"
+	assert_has "$RUN/o.fail" "error: item 1 failed to build" "the first ones"
+	assert_has "$RUN/o.fail" "error: item 8 failed to build"
+	assert_lacks "$RUN/o.fail" "error: item 9 failed" "not the ninth"
+	assert_has "$RUN/o.fail" "and 12 more in the log"
+	one_bell_last "$RUN/o"
+	assert_has "$rl" "  ... and 12 more in the log" "the root log says it too"
+	assert_eq "8 lines in the errors block" 8 "$(grep -c '^  error: item ' "$rl")"
+	rl_clean "$rl"
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" UI_ERROR_LINES=3 -- err many
+	fail_part "$RUN/o"
+	assert_eq "UI_ERROR_LINES=3" 3 "$(occurrences "$RUN/o.fail" "error: item ")"
+	assert_has "$RUN/o.fail" "and 17 more in the log"
+}
+
+test_failure_errors_none() {
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" -- err none
+	assert_eq "exit code" 1 "$RC"
+	fail_part "$RUN/o"
+	assert_lacks "$RUN/o.fail" "the error" "no match: no block"
+	assert_has "$RUN/o.fail" "noise line 60" "the tail as before"
+	assert_has "$RUN/o.fail" "a.log" "the tail's heading as before"
+	assert_lacks "$RUN/o.fail" $'\033[31m    ' "nothing red in the tail"
+	assert_lacks "$RUN/work/features/deploy.log" "errors:" "no errors: block in the root log"
+	one_bell_last "$RUN/o"
+}
+
+test_failure_errors_script() {
+	# A deploy.sh `die` message lands in the run's deploy.log, not in the step log.
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" EX_AFTER=40 -- errdie
+	assert_eq "exit code" 5 "$RC"
+	fail_part "$RUN/o"
+	assert_has "$RUN/o.fail" "the error (script output)"
+	assert_has "$RUN/o.fail" "fatal: DEPLOY_ENV is not set, cannot continue"
+	assert_eq "once" 1 "$(occurrences "$RUN/o.fail" "fatal: DEPLOY_ENV")"
+	assert_has "$RUN/work/features/deploy.log" "errors: (lines of deploy.log that look like errors)"
+	one_bell_last "$RUN/o"
+	# Within the last 25 lines of the script output: no block, red in the tail.
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" EX_AFTER=3 -- errdie
+	assert_eq "near: exit code" 5 "$RC"
+	fail_part "$RUN/o"
+	assert_lacks "$RUN/o.fail" "the error"
+	assert_eq "near: once" 1 "$(occurrences "$RUN/o.fail" "fatal: DEPLOY_ENV")"
+	assert_has "$RUN/o.fail" $'\033[31m    fatal: DEPLOY_ENV' "red in the tail"
+	one_bell_last "$RUN/o"
+}
+
+test_failure_errors_pattern() {
+	# Replaced, to something that matches the cause only.
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" UI_ERROR_PATTERN="Connection timed" -- err apt
+	assert_eq "exit code" 1 "$RC"
+	fail_part "$RUN/o"
+	assert_has "$RUN/o.fail" "the error"
+	assert_eq "the cause once" 1 "$(occurrences "$RUN/o.fail" "$CAUSE")"
+	one_bell_last "$RUN/o"
+	# Extended: the default plus a project word.
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" UI_ERROR_PATTERN="noise line 7|$("$BASH" -c '. "$1"; echo "$UI_ERROR_PATTERN_DEFAULT"' _ "$LIB")" -- err apt
+	fail_part "$RUN/o"
+	assert_has "$RUN/o.fail" "the error"
+	assert_eq "default part still matches" 1 "$(occurrences "$RUN/o.fail" "$CAUSE")"
+	# Matches nothing: no block.
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" UI_ERROR_PATTERN="zzzzz" -- err apt
+	assert_eq "exit code (no match)" 1 "$RC"
+	fail_part "$RUN/o"
+	assert_lacks "$RUN/o.fail" "the error"
+	assert_lacks "$RUN/o.fail" $'\033[31m    ' "no red lines"
+	one_bell_last "$RUN/o"
+	# Empty: switched off.
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" UI_ERROR_PATTERN= -- err apt
+	fail_part "$RUN/o"
+	assert_lacks "$RUN/o.fail" "the error"
+	# Invalid regex: no block, the failure view is the same, exit code and bell untouched.
+	new_run features
+	ex_pty "$RUN/o" features "$FEATURES" UI_ERROR_PATTERN="(" -- err apt
+	assert_eq "exit code (invalid pattern)" 1 "$RC"
+	fail_part "$RUN/o"
+	assert_has "$RUN/o.fail" "Deploy failed"
+	assert_lacks "$RUN/o.fail" "the error"
+	assert_has "$RUN/o.fail" "noise line 60" "the tail is there"
+	assert_lacks "$RUN/o.fail" "grep:" "no grep complaint on the terminal"
+	one_bell_last "$RUN/o"
 }
 
 # --- tests: the root log (UI_ROOT_LOG, deploy.log in the checkout root) ----------------
