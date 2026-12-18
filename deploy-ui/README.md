@@ -95,6 +95,7 @@ Source order in a project's `deploy.sh`: the core, then the project file, then t
 | `UI_ASCII` | `0` | `1` forces the ASCII glyphs |
 | `UI_TRAILER` | none | name of a function whose stdout is printed after the Links block, before the bell (a health table) |
 | `UI_HEAD_AFTER`, `UI_COMMITS` | none, `0` | the commit after the pull and how many are new; set by `deploy.sh` after `git pull`, drawn in the header and as `Shipped` |
+| `UI_ROOT_LOG` | `deploy.log` | where the last run's plain-text log goes, relative to the directory `ui_init` runs from (see [The root log](#the-root-log-deploylog-in-the-checkout)); empty turns it off |
 | `UI_SHOW_COMMITS` | `1` | `0` for a deploy that never pulls: no `<sha>, no new commits` line in the summary, and no `?` in the header when `HEAD_BEFORE` is empty. New commits (`UI_HEAD_AFTER` set) are still shown |
 
 ### Functions a project calls
@@ -140,6 +141,38 @@ trailer), `ui_plural N WORD`, `ui_fit TEXT WIDTH`, `ui_sanitize` (stdin to plain
 `<state>/<UI_NAME>-deploy/<checkout dir>/<run>/` holds `deploy.log` (the script's own stdout/stderr, live mode), one
 `<step id>.log` per step, and the directory above it a `timings` file (a running average per step, so the bar learns how
 long this host's build takes). The newest 15 runs are kept.
+
+### The root log: `deploy.log` in the checkout
+
+`UI_ROOT_LOG` (default `deploy.log`; an empty value turns it off) is a plain-text file in the directory `ui_init` runs
+from, which is the checkout root because `deploy.sh` `cd`s there first. A relative value is resolved against that
+directory, an absolute one is used as is. It exists so that when a deploy fails the log is right there, not three
+directories down in the state dir. Nothing is written in a dry run (no `ui_init`).
+
+- **It holds the last run only.** `ui_init` truncates it. Older runs stay in the state dir (newest 15). One file per
+  checkout, mode 600 (tool output can hold sensitive values; an existing wider mode is tightened).
+- **It fills as the run goes**, so a run that is killed (SIGKILL, a closed terminal) still leaves everything up to its
+  last finished step: first a header (name, host, profile, start time with date, head before, checkout, run directory,
+  live or plain); then, each time a step ends (done, warn, failed, skipped, `ui_step_failed`), one section: a heading
+  `--- [2/4] PHP deps (composer) | Backend | done | 0.1s`, the summary line (or the skip or problem reason) and that step's
+  log.
+- **At the end, on every exit path** (`ui_finish`, `ui_finish` with problems, a failure, Ctrl-C or TERM): the
+  still-running step's section (state `failed` or `aborted`), the script's own output (the run dir's `deploy.log`, live
+  mode), the warnings and problems, on success the links as plain text, and a last line
+  `RESULT: Deployed | exit 0 | took 41s | ended 2026-12-18 10:15:03 +0100`, or `Deployed with 1 problem | exit 1`,
+  `Deploy failed at <step> | exit 3`, `Deploy aborted at <step> | exit 130` (`UI_LABEL` and `UI_FAIL_LABEL` supply the
+  words).
+- **Plain text only:** escape sequences (CSI, OSC) and control bytes (BEL) are stripped from tool output on the way in,
+  and a CR progress line keeps only its last state. Works in live and in plain mode.
+- **It never breaks a deploy.** If the file cannot be created or written (a read-only checkout, a full disk, a directory
+  named `deploy.log`) there is simply no file: no error on the terminal, the exit status and the bell are untouched.
+  The first failed write turns the file off for the rest of the run.
+- The terminal's footer names it under the state-dir line (`./deploy.log`), on success and on failure, and only when
+  the file was written.
+
+It must be gitignored: `deploy-ui/bin/vendor <checkout>` appends `/deploy.log` to the project's `.gitignore` (with a
+comment, once) unless `git check-ignore deploy.log` already says it is ignored, and `--check` notes a project where it
+is not. A project that sets another `UI_ROOT_LOG` name adds that to its `.gitignore` itself.
 
 ## A project
 
@@ -236,7 +269,7 @@ behaviours.
 ## Vendoring and the drift check
 
 ```
-deploy-ui/bin/vendor <checkout>                       # writes <checkout>/bin/lib/deploy-ui.sh
+deploy-ui/bin/vendor <checkout>                       # writes <checkout>/bin/lib/deploy-ui.sh, gitignores /deploy.log
 deploy-ui/bin/vendor --check <checkout> [<checkout>...]  # exit 1 on a hand edit; says current or outdated
 ```
 
