@@ -132,6 +132,21 @@ naive)
 	capture naive
 	echo ok >"$EX_OUT/after"
 	;;
+err)
+	ui_begin a "Alpha"
+	capture stub-err "${2:-apt}"
+	;;
+errdie)
+	ui_begin a "Alpha"
+	capture stub-err none || true
+	echo "fatal: DEPLOY_ENV is not set, cannot continue" >&2
+	i=0
+	while [ "$i" -lt "${EX_AFTER:-0}" ]; do
+		echo "script line $i"
+		i=$((i + 1))
+	done
+	exit 5
+	;;
 fail)
 	echo "SCRIPT-SAYS before the step"
 	ui_begin a "Alpha"

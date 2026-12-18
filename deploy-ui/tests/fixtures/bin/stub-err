@@ -1,0 +1,34 @@
+#!/bin/sh
+# A failing tool for the failure view. Mode: apt (the cause first, 60 lines of noise after), near (the
+# cause in the last 25 lines), many (20 error lines, then noise), none (noise only, nothing that looks like an error).
+noise() {
+	i=1
+	while [ "$i" -le "$1" ]; do
+		echo "noise line $i"
+		i=$((i + 1))
+	done
+}
+case "${1:-apt}" in
+apt)
+	echo "Step 5/9 : RUN apt-get update"
+	echo "E: Could not connect to deb.debian.org:80 - connect (110: Connection timed out)"
+	noise 60
+	;;
+near)
+	noise 40
+	echo "E: Could not connect to deb.debian.org:80 - connect (110: Connection timed out)"
+	noise 5
+	;;
+many)
+	i=1
+	while [ "$i" -le 20 ]; do
+		echo "error: item $i failed to build"
+		i=$((i + 1))
+	done
+	noise 60
+	;;
+none)
+	noise 60
+	;;
+esac
+exit 1
