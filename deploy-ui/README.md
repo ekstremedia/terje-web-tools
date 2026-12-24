@@ -41,6 +41,7 @@ When it ends (the block is replaced by this, then the links, then the bell):
   Shipped   7c1e0b22 Fix the tide table
             1b2f3c4d Add the sunrise card
 
+  ran  2026-12-17 14:02:11 to 14:04:52 CET
   log  ~/.local/state/nesthus-deploy/nesthus-prod/2026-12-17T14-02-11/
 
   ● Links

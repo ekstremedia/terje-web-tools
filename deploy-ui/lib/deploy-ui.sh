@@ -49,7 +49,7 @@
 #   - BSD userland: no GNU `sed \|`, no `date +%N`/`%3N`, no `sed -i`, no
 #     `readlink -f`, no `grep -P`.
 
-UI_VERSION="1.3.0"
+UI_VERSION="1.4.0"
 
 # What a project sets (all optional except UI_NAME, which ui_init needs):
 UI_NAME=${UI_NAME:-}                # state directory and window title: nesthus, turlink, ...
@@ -79,6 +79,7 @@ UI_STEP_LOG=''
 UI_CHILD=''
 UI_NOW=0
 UI_T0=0
+UI_STARTED='' # when the run began, local date and time
 UI_STEP_T0=0
 UI_DRAWN=0
 UI_TICK=0
@@ -851,6 +852,7 @@ ui_init() {
 	ui_load_timings
 	ui_clock
 	UI_T0=$UI_NOW
+	UI_STARTED=$(date '+%Y-%m-%d %H:%M:%S')
 	ui_rl_init "$1"
 	exec 3>&1 4>&2
 	trap ui_on_exit EXIT
@@ -1234,7 +1236,9 @@ ui_footer() {
 	# `\~/.local/...`), and it cannot parse a nested `${HOME:-/...}` with an
 	# unescaped `/` in the pattern ("bad substitution"). bash 5 does both.
 	local t='~' h="${HOME:-/nonexistent}"
-	printf '\n  %slog  %s%s\n' "$U_DIM" "${UI_RUN_DIR/#$h/$t}/" "$U_RESET" >&3
+	# When the run took place, so an old one in the scrollback can be dated.
+	printf '\n  %sran  %s to %s%s\n' "$U_DIM" "$UI_STARTED" "$(date '+%H:%M:%S %Z')" "$U_RESET" >&3
+	printf '  %slog  %s%s\n' "$U_DIM" "${UI_RUN_DIR/#$h/$t}/" "$U_RESET" >&3
 	if [ -n "$UI_RL" ]; then
 		printf '       %s%s%s\n' "$U_DIM" "$UI_RL_SHOW" "$U_RESET" >&3
 	fi
