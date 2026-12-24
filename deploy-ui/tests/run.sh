@@ -249,6 +249,7 @@ test_live_success() {
 	new_run example
 	ex_pty "$RUN/o" example "$EXAMPLE" PROFILE=docker
 	assert_eq "exit code" 0 "$RC"
+	assert_true "the footer says when it ran" grep -aqE 'ran  [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} to [0-9:]{8} ' "$RUN/o"
 	one_bell_last "$RUN/o"
 	assert_has "$RUN/o" Backend
 	assert_has "$RUN/o" Frontend
@@ -300,6 +301,7 @@ test_live_failure() {
 	assert_lacks "$RUN/o" "Deployed example.test"
 	assert_lacks "$RUN/o" Links "no Links block after a failure"
 	assert_lacks "$RUN/o" http://localhost:8100
+	assert_true "the footer says when it ran" grep -aqE 'ran  [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} to [0-9:]{8} ' "$RUN/o"
 	one_bell_last "$RUN/o"
 	osc_ends_in_st "$RUN/o"
 }
